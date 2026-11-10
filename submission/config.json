@@ -1,0 +1,4 @@
+{
+  "max_tool_calls": 8,
+  "max_repair_attempts": 3
+}
