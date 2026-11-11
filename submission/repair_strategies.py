@@ -3,12 +3,21 @@ import sqlglot
 from sqlglot import exp
 from typing import Dict, List, Optional, Any
 import re
-from submission.schema_utils import (
-    parse_schema, extract_tables_from_sql, extract_columns_from_sql,
-    extract_joins_from_sql, extract_where_conditions, has_aggregate,
-    has_distinct, find_missing_joins, suggest_join_fix,
-    validate_column_names, check_aggregation_groupby, suggest_distinct_fix
-)
+
+try:  # repository-root layout
+    from submission.schema_utils import (
+        parse_schema, extract_tables_from_sql, extract_columns_from_sql,
+        extract_joins_from_sql, extract_where_conditions, has_aggregate,
+        has_distinct, find_missing_joins, suggest_join_fix,
+        validate_column_names, check_aggregation_groupby, suggest_distinct_fix
+    )
+except ImportError:  # export layout (PYTHONPATH points at this directory)
+    from schema_utils import (  # type: ignore
+        parse_schema, extract_tables_from_sql, extract_columns_from_sql,
+        extract_joins_from_sql, extract_where_conditions, has_aggregate,
+        has_distinct, find_missing_joins, suggest_join_fix,
+        validate_column_names, check_aggregation_groupby, suggest_distinct_fix
+    )
 
 
 class RepairStrategy:

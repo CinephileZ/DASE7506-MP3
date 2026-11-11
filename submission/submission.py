@@ -1,17 +1,14 @@
-"""Replace the zero-tool starter with a state-dependent SQL repair agent."""
-import json
-from pathlib import Path
-from submission.agent import SQLRepairAgent, create_agent as create_agent_impl
+"""SQL repair agent entry point.
 
+Import note: the grading runner puts *this export directory* on ``PYTHONPATH``,
+which makes ``agent`` a top-level module. When the repository root is on the
+path instead (for example when running the local harness without ``PYTHONPATH``)
+the ``submission.agent`` form is the one that resolves. Support both so the
+entry point is reproducible under either invocation.
+"""
+try:  # repository-root layout
+    from submission.agent import SQLRepairAgent, create_agent  # noqa: F401
+except ImportError:  # export layout (PYTHONPATH points at this directory)
+    from agent import SQLRepairAgent, create_agent  # noqa: F401
 
-def create_agent(checkpoint=None):
-    """Factory function required by the evaluation framework."""
-    config = {}
-    if checkpoint:
-        try:
-            with open(checkpoint, 'r') as f:
-                config = json.load(f)
-        except Exception:
-            pass
-
-    return SQLRepairAgent(config)
+__all__ = ["create_agent", "SQLRepairAgent"]
