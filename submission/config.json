@@ -3,5 +3,6 @@
   "max_candidates": 5,
   "use_hints": true,
   "use_retrieve": false,
-  "use_local_repairs": true
+  "use_local_repairs": true,
+  "use_column_permutation": true
 }

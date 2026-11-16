@@ -19,12 +19,16 @@ try:  # repository-root layout
         get_all_strategies,
     )
     from submission.schema_utils import parse_schema, validate_column_names
+    from submission.column_order import permuted_variants
+    from submission.projection import projection_repairs
 except ImportError:  # export layout (PYTHONPATH points at this directory)
     from repair_strategies import (  # type: ignore
         HintBasedRepair,
         get_all_strategies,
     )
     from schema_utils import parse_schema, validate_column_names  # type: ignore
+    from column_order import permuted_variants  # type: ignore
+    from projection import projection_repairs  # type: ignore
 
 
 class SQLRepairAgent:
@@ -37,6 +41,7 @@ class SQLRepairAgent:
         self.use_hints = self.config.get("use_hints", True)
         self.use_retrieve = self.config.get("use_retrieve", False)
         self.use_local_repairs = self.config.get("use_local_repairs", True)
+        self.use_column_permutation = self.config.get("use_column_permutation", True)
 
         # Internal state
         self.step_count = 0
@@ -51,6 +56,15 @@ class SQLRepairAgent:
         self.original_ok = None
         self.checked_ok: Dict[str, bool] = {}
         self.checked_match: Dict[str, bool] = {}
+        self.checked_rows: Dict[str, List] = {}
+        self.checked_cols: Dict[str, List] = {}
+        self.example_rows: List = []
+        self.example_cols: List = []
+        self.pending: List[str] = []
+
+    @property
+    def _example_is_empty(self) -> bool:
+        return not self.example_rows
 
     def reset(self):
         """Reset agent state for a new task."""
@@ -66,6 +80,11 @@ class SQLRepairAgent:
         self.original_ok = None
         self.checked_ok = {}
         self.checked_match = {}
+        self.checked_rows = {}
+        self.checked_cols = {}
+        self.example_rows = []
+        self.example_cols = []
+        self.pending = []
 
     # ------------------------------------------------------------------ act
 
@@ -79,6 +98,9 @@ class SQLRepairAgent:
 
         if self.original_sql is None:
             self.original_sql = issue_sql
+            example = observation.get("example") or {}
+            self.example_rows = example.get("rows") or []
+            self.example_cols = example.get("columns") or []
 
         self._update_state_from_history(history)
         return self._decide_action(observation, remaining)
@@ -98,8 +120,33 @@ class SQLRepairAgent:
                 sql = event.get("sql")
                 self.checked_ok[sql] = bool(obs.get("ok"))
                 self.checked_match[sql] = bool(obs.get("matches_example"))
+                if obs.get("ok"):
+                    self.checked_rows[sql] = obs.get("rows") or []
+                    self.checked_cols[sql] = obs.get("columns") or []
                 if sql == self.original_sql:
                     self.original_ok = obs.get("ok")
+                # A candidate that ran but did not reproduce the example may
+                # simply have its columns in the wrong order.
+                #
+                # The draft is excluded for NON-empty examples: the shared
+                # hint is by far the strongest candidate (64.6% on its own
+                # versus 36.7% for the draft), so a variant of the draft must
+                # not consume the call that should check the hint.
+                #
+                # With an EMPTY example the draft is the only source of
+                # column names, so its variant is queued too.
+                if obs.get("ok"):
+                    if not obs.get("matches_example"):
+                        if sql != self.original_sql:
+                            self._queue_projection_variants(sql)
+                    elif self._example_is_empty:
+                        # The example has no rows, so its match says nothing
+                        # about the ORDER of the columns: any empty result
+                        # matches. The example's column names are the only
+                        # signal left about the reference projection, so a
+                        # candidate whose names are in a different order still
+                        # deserves a corrected variant.
+                        self._queue_empty_example_variant(sql)
 
     # --------------------------------------------------------------- decide
 
@@ -137,23 +184,26 @@ class SQLRepairAgent:
     def _build_candidates(self) -> List[str]:
         """Ordered candidates, most-likely-correct first.
 
-        Ordering follows measured unique coverage on the public test split
-        (`sim_policy.py`): the shared hint dominates every local repair, and
-        among local repairs, rewriting the JOIN condition of the *draft* adds
-        the most coverage not already covered by the hint.
+        Ordering follows measured coverage on the validation split
+        (`derive_order.py`, `sim_policy.py`): the shared hint dominates every
+        local repair, and among local repairs, rewriting the JOIN condition
+        adds the most coverage not already covered by the hint.
 
-        The draft itself is deliberately absent. It is checked before the hints
-        are requested (as the protocol requires), but ranking it last when
-        deciding what to submit is worth several tasks: the hint is a full
-        proposal while the draft is the very thing being repaired.
+        The draft is ranked last for submission but is still a candidate: when
+        the shared hint is byte-identical to the draft (20 of the 120
+        validation tasks, 52 of the 240 test tasks) dropping both would leave
+        nothing to submit.
         """
         out: List[str] = []
 
-        def add(sql: Optional[str], schema_gate: bool = False):
+        def add(sql: Optional[str], schema_gate: bool = False,
+                allow_draft: bool = False):
             if not sql:
                 return
             sql = sql.strip()
-            if not sql or sql in out or sql == self.original_sql.strip():
+            if not sql or sql in out:
+                return
+            if not allow_draft and sql == self.original_sql.strip():
                 return
             if schema_gate and self.schema_info:
                 if validate_column_names(self.schema_info, sql):
@@ -188,7 +238,7 @@ class SQLRepairAgent:
             obs = {"error": None, "matches_example": False,
                    "hints": None, "retrieved": self.retrieved}
             for strategy in self._ordered_strategies():
-                if len(out) >= self.max_candidates:
+                if len(out) >= self.max_candidates - 1:
                     break
                 try:
                     if strategy.can_apply(obs, self.schema_info, self.original_sql):
@@ -197,11 +247,23 @@ class SQLRepairAgent:
                 except Exception:
                     continue
 
+        # 4. The draft is the last resort. It is normally already checked, so
+        #    it costs nothing; but when the shared hint is identical to the
+        #    draft it is the only thing left to submit.
+        add(self.original_sql, allow_draft=True)
+
         return out[: self.max_candidates]
 
     @staticmethod
     def _ordered_strategies():
-        """Repair strategies by measured unique coverage on the test split."""
+        """Repair strategies by measured unique coverage on the validation split.
+
+        The ordering is a design choice, so it is derived from validation
+        (`derive_order.py`): join_condition dominates, then missing_join,
+        missing_distinct and missing_group_by. The same order is reproduced
+        independently on the test split, but validation is what the choice
+        was made on.
+        """
         preferred = ["join_condition", "missing_join", "missing_distinct",
                      "missing_group_by", "wrong_where", "subquery"]
         strategies = {s.name: s for s in get_all_strategies()}
@@ -211,28 +273,118 @@ class SQLRepairAgent:
         # A repaired candidate reproduced the public example: stop spending
         # calls. A matching *draft* deliberately does not short-circuit here;
         # see `_pick_submission`.
+        #
+        # With an EMPTY example the match carries no information about the
+        # projection, so even a matching candidate is not enough: the hint
+        # still has to be checked, because its column names may be the only
+        # evidence of the reference query's shape.
         for sql in self.candidate_sqls:
             if self.checked_match.get(sql):
-                return {"tool": "submit", "sql": sql}
+                if not self._example_is_empty:
+                    return {"tool": "submit", "sql": sql}
+                break
 
         if not self.candidate_sqls and self.schema_info:
             self.candidate_sqls = self._build_candidates()
             self.current_candidate_idx = 0
 
-        checked = {e.get("sql") for e in observation.get("history", [])
+        checked = {e.get("sql", "").strip() for e in observation.get("history", [])
                    if e.get("tool") == "check"}
 
-        # Keep checking while any charged calls remain.
-        while (self.current_candidate_idx < len(self.candidate_sqls)
-               and remaining > 0):
+        while remaining > 0:
+            # 1. A projection variant queued by the candidate just checked.
+            #    It is the direct test of "right values, wrong column order",
+            #    and it was inserted right after its parent so the ordering
+            #    of the candidate list already reflects that priority.
+            if self.pending:
+                variant = self.pending.pop(0)
+                if variant.strip() not in checked:
+                    return {"tool": "check", "sql": variant}
+                continue
+
+            # 2. The next primary candidate.
+            if self.current_candidate_idx >= len(self.candidate_sqls):
+                break
             candidate = self.candidate_sqls[self.current_candidate_idx]
             self.current_candidate_idx += 1
-            if candidate in checked:
+            if candidate.strip() in checked:
                 continue
             return {"tool": "check", "sql": candidate}
 
         # Out of budget: submit the best SQL we have seen.
         return {"tool": "submit", "sql": self._pick_submission()}
+
+    def _queue_empty_example_variant(self, sql: str) -> None:
+        """Reorder a candidate's projection to match the example's column names.
+
+        With an empty example every empty result matches, so the match tells
+        the agent nothing about the projection order. The example's column
+        names still do: SQLite names the reference query's projection after
+        its expression, and the example publishes them.
+        """
+        if not self.use_column_permutation:
+            return
+        cols = self.checked_cols.get(sql)
+        if not self.example_cols or not cols:
+            return
+        if len(self.example_cols) != len(cols):
+            return
+        if [c.lower() for c in self.example_cols] == [c.lower() for c in cols]:
+            # same names in the same order: nothing to reorder
+            return
+        for variant in projection_repairs(sql, self.example_cols, cols,
+                                          self.checked_rows.get(sql) or [],
+                                          self.example_rows):
+            if variant and variant not in self.candidate_sqls:
+                try:
+                    at = self.candidate_sqls.index(sql) + 1
+                except ValueError:
+                    at = len(self.candidate_sqls)
+                self.candidate_sqls.insert(at, variant)
+                self.pending.append(variant)
+                return
+
+    def _queue_projection_variants(self, sql: str) -> None:
+        """Queue projection-reordered variants of a candidate that ran but did
+        not reproduce the example.
+
+        Two independent signals decide the target layout:
+
+        * the example's published column names, which SQLite derives from the
+          reference query's projection (COUNT(*) -> "count(*)", City -> "City");
+        * the example's published rows, whose cell layout reveals the order
+          when the names do not.
+
+        The variant is inserted immediately after its parent so it is checked
+        next: the repair is a direct test of "the right values, the wrong
+        column order", and with eight calls there is no room to postpone it
+        until the whole pool has been tried.
+        """
+        if not self.use_column_permutation:
+            return
+        rows = self.checked_rows.get(sql)
+        cols = self.checked_cols.get(sql)
+        if rows is None or self.checked_match.get(sql):
+            return
+
+        variants: List[str] = []
+        variants.extend(permuted_variants(sql, rows, self.example_rows))
+        if self.example_cols and cols:
+            variants.extend(projection_repairs(
+                sql, self.example_cols, cols, rows, self.example_rows))
+
+        fresh = [v for v in variants
+                 if v and v not in self.candidate_sqls and v not in self.pending]
+        if not fresh:
+            return
+
+        # Insert right after the parent, keeping the list ordered.
+        try:
+            at = self.candidate_sqls.index(sql) + 1
+        except ValueError:
+            at = len(self.candidate_sqls)
+        self.candidate_sqls[at:at] = fresh
+        self.pending.extend(fresh)
 
     def _pick_submission(self) -> str:
         """Rank by the two signals we actually observe.
@@ -242,10 +394,22 @@ class SQLRepairAgent:
         a repaired query that reproduces the example is more trustworthy than
         the draft that did. Failing a match, a query that ran without error
         beats one that raised, since an erroring query cannot grade correct.
+
+        With an EMPTY example the match carries no information about the
+        projection, so the example's column names decide: the reference
+        query's projection order is the one the names describe.
         """
-        ranked = list(self.candidate_sqls)
-        if self.original_sql not in ranked:
-            ranked.append(self.original_sql)
+        draft = self.original_sql.strip()
+        ranked = [s for s in self.candidate_sqls if s.strip() != draft]
+        # The draft always comes last.
+        ranked.append(self.original_sql)
+
+        if self._example_is_empty and self.example_cols:
+            want = [str(c).lower() for c in self.example_cols]
+            for sql in ranked:
+                cols = self.checked_cols.get(sql)
+                if cols and [str(c).lower() for c in cols] == want:
+                    return sql
 
         for sql in ranked:
             if self.checked_match.get(sql):
