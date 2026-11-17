@@ -190,6 +190,53 @@ to outrank the shared hint, whatever the queue it sits in.
 
 ---
 
+## Round 5 — Three signals for the column order, and one prior that had to go
+
+### 5a. Row values beat column names
+
+The projection repair had two signals: the example's column names and the
+example's rows. The example's ROW VALUES turned out to be the stronger one,
+because they identify the layout even when the reference aliased its columns
+and even when the candidate is a different query that computes the same thing.
+
+`submission/row_agreement.py` matches each candidate column against each
+example column by comparing their value sequences, derives the permutation
+from that agreement, and re-projects the candidate. It is tried first,
+ahead of the name-based and value-permutation repairs.
+
+### 5b. The prior that had to go
+
+Six of the eight recoverable tasks had an EMPTY example, so the observation
+could not say which candidate was right and only a prior could. The prior
+used the question's phrasing: "the battle that lost X and Y" names one entity,
+so DISTINCT is right; "the names of the people who teach math courses" asks
+for a set, so DISTINCT is wrong.
+
+Measured on both splits, it traded one task for another — net zero on test,
+-1 on validation. A coin flip is not an improvement, so it was removed
+rather than shipped. Three things had to be right for it to even be
+neutral, and each was found by looking at the specific tasks it broke:
+
+| Cue | Reading | Result |
+|---|---|---|
+| "the" | one entity | too broad: "the names of the people" is a set |
+| "distinct" | a set, so no DISTINCT | backwards: "distinct types" needs DISTINCT |
+| "how many" | a count, so no DISTINCT | too broad: "how many times at most" is one row per occurrence |
+
+The final version of the cue got all six cases right in isolation, and still
+came out net zero on the benchmark — which says the empty-example tasks are
+not decidable from the question alone.
+
+### 5c. What else was tried in this round
+
+| Idea | Result |
+|---|---|
+| Relocating a filter whose literal lives in another column | +1 task on test, 0 on validation; needs 3–10 probe calls and 44 of 46 affected tasks have no other home |
+| Replacing the ORDER BY key with an aggregate | 0 wins; 115 of 143 variants error out |
+| Adding a filter anchored on the example's values | 0 wins; 24 of 69 variants error out |
+
+---
+
 ## What was tried and rejected
 
 Each of these was implemented and measured; none earned a place in the export.
@@ -219,6 +266,7 @@ Each of these was implemented and measured; none earned a place in the export.
 | `submission.py` | entry point; loads under both the repository-root and the export layout |
 | `agent.py` | the perceive-plan-act loop, candidate construction, selection policy |
 | `projection.py` | projection reconstruction from the example's column names and rows |
+| `row_agreement.py` | projection reconstruction from the example's row values |
 | `column_order.py` | value-based column permutation |
 | `distinct_repair.py` | adds or removes DISTINCT per the example's row count |
 | `repair_strategies.py` | 8 schema-driven repair strategies |
@@ -251,10 +299,10 @@ Each of these was implemented and measured; none earned a place in the export.
 |---|---|---|---|
 | full agent | **76.67%** (92) | **72.92%** (175) | 5.13 |
 | `use_column_permutation: false` | 69.17% (83) | 68.75% (165) | 5.20 |
-| `use_distinct_repair: false` | 75.83% (91) | 72.50% (174) | 4.24 |
+| `use_distinct_repair: false` | 75.83% (91) | 72.50% (174) | 4.25 |
 | `use_hints: false` | 44.17% (53) | 43.33% (104) | 3.38 |
 | `use_local_repairs: false` | 76.67% (92) | 72.08% (173) | 5.03 |
-| `use_retrieve: true` | 76.67% (92) | 72.92% (175) | 5.93 |
+| `use_retrieve: true` | 76.67% (92) | 72.92% (175) | 5.94 |
 
 Reading:
 
@@ -266,7 +314,7 @@ Reading:
 - **Local repairs add ~0.8 points** on test and are neutral on validation:
   cheap insurance rather than a driver.
 - **`retrieve` is accuracy-neutral and costs ~0.8 charged call per task**
-  (5.13 → 5.93), so dropping it buys budget for another candidate check.
+  (5.13 → 5.94), so dropping it buys budget for another candidate check.
 
 ---
 
