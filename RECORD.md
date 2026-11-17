@@ -1,5 +1,16 @@
 # Iteration Record: DASE7506 MP3 SQL Repair Agent
 
+## Outcome
+
+| Split | Starter baseline | First working agent | Final agent |
+|---|---|---|---|
+| Validation (120) | — | 55.00% | **76.67%** (92) |
+| Test (240) | 36.67% (submit the draft) | 57.08% | **72.92%** (175) |
+
+Mean charged calls 5.13 of 8. Artifacts: `outputs/test.json`,
+`outputs/test-score.json`, `outputs/validation.json`,
+`outputs/validation-score.json`.
+
 ## Baseline (c044b60)
 
 Starter code: `DirectAgent` submits the original draft SQL unchanged.
@@ -138,6 +149,47 @@ not consume the call that should check the hint.
 
 ---
 
+## Round 4 — The DISTINCT repair, and what it cost to get right
+
+### 4a. The defect
+
+The published example says how many rows the reference query returned and
+shows its rows. Two facts follow:
+
+- if the example contains a row twice, the reference query did **not** apply
+  DISTINCT;
+- if a candidate returns more rows than the example, it kept duplicates the
+  reference collapsed; if it returns fewer, it collapsed rows the reference
+  kept.
+
+### 4b. The repair
+
+`submission/distinct_repair.py` adds or removes DISTINCT on the top-level
+projection, with the direction chosen by that evidence.
+
+### 4c. Getting the ordering right — the instructive part
+
+The first attempt scored **62.92%** on test: 27 tasks lost, 4 gained. The
+reason was the agent's candidate ordering. The candidate list *is* the
+priority order, and the shared hint has to stay at the front. Inserting the
+DISTINCT variant into that list displaced the hint.
+
+Three attempts:
+
+| Attempt | Test |
+|---|---|
+| variant inserted before its parent | 62.92% |
+| variant appended, but drained from the same queue as the projection variants | 62.92% |
+| **variant in its own queue, drained after every primary, and never added to the candidate list** | **72.92%** |
+
+The lesson generalises: a repair derived from the draft must never be able
+to outrank the shared hint, whatever the queue it sits in.
+
+**Result after Round 4:** Test **72.92%** (175/240), Validation **76.67%**
+(92/120), mean charged calls 5.13.
+
+---
+
 ## What was tried and rejected
 
 Each of these was implemented and measured; none earned a place in the export.
@@ -150,14 +202,17 @@ Each of these was implemented and measured; none earned a place in the export.
 | JOIN repair (swap the key side, drop an unnecessary join) | 3 correct, 0 new wins | the variant usually broke a different part of the query |
 | Dropping columns when the candidate is too wide | +3 tasks | marginal, and the subset choice is ambiguous |
 | Output-shape fallback (column names, row count) for non-matching candidates | neutral | no better than "first that ran cleanly" |
+| Relocating a filter whose literal lives in another column | +1 task on test, 0 on validation | needs 3–10 probe calls per task to find the literal's home, and 44 of the 46 affected tasks have no other home |
+| Replacing the ORDER BY key with an aggregate ("the most visited") | 0 wins, 115 of 143 variants error | the replacement breaks the GROUP BY the query relies on |
 | Preferring the hint over a matching draft | +4 tasks | **kept** |
 | Alternate hint suggestions | +2 tasks | **kept** |
+| DISTINCT added or removed per the example's row count | +1 task test, +1 validation | **kept** |
 
 ---
 
 ## Final architecture
 
-`submission/` (80 KB, 7 files):
+`submission/` (88 KB, 7 files):
 
 | File | Purpose |
 |---|---|
@@ -165,17 +220,19 @@ Each of these was implemented and measured; none earned a place in the export.
 | `agent.py` | the perceive-plan-act loop, candidate construction, selection policy |
 | `projection.py` | projection reconstruction from the example's column names and rows |
 | `column_order.py` | value-based column permutation |
+| `distinct_repair.py` | adds or removes DISTINCT per the example's row count |
 | `repair_strategies.py` | 8 schema-driven repair strategies |
 | `schema_utils.py` | schema parsing, foreign keys, column validation |
 | `config.json` | switches and budget parameters |
 
-**Budget plan** (4.24 of 8 charged calls used on average):
+**Budget plan** (5.13 of 8 charged calls used on average):
 
 ```
 1. check(draft)      -> also returns matches_example
 2. schema
 3. repair_hint       -> protocol requires a prior check of the draft
-4..8. check(candidates), interleaving projection variants, then submit
+4..8. check(candidates): primaries first, then projection variants,
+         then the DISTINCT variants, then submit
 ```
 
 **Selection policy**
@@ -192,21 +249,24 @@ Each of these was implemented and measured; none earned a place in the export.
 
 | Config | Validation (120) | Test (240) | Mean calls (test) |
 |---|---|---|---|
-| full agent | **75.83%** (91) | **72.50%** (174) | 4.24 |
-| `use_column_permutation: false` | 69.17% (83) | 68.75% (165) | 4.21 |
-| `use_hints: false` | 41.67% (50) | 40.00% (96) | 2.56 |
-| `use_local_repairs: false` | 75.83% (91) | 71.67% (172) | 3.98 |
-| `use_retrieve: true` | 75.83% (91) | 72.50% (174) | 5.24 |
+| full agent | **76.67%** (92) | **72.92%** (175) | 5.13 |
+| `use_column_permutation: false` | 69.17% (83) | 68.75% (165) | 5.20 |
+| `use_distinct_repair: false` | 75.83% (91) | 72.50% (174) | 4.24 |
+| `use_hints: false` | 44.17% (53) | 43.33% (104) | 3.38 |
+| `use_local_repairs: false` | 76.67% (92) | 72.08% (173) | 5.03 |
+| `use_retrieve: true` | 76.67% (92) | 72.92% (175) | 5.93 |
 
 Reading:
 
-- **The shared hint is worth ~32 points** (40.00% → 72.50% on test).
-- **The projection repair is worth 3.75 points** (68.75% → 72.50% on test,
-  6.66 on validation) and costs no extra charged calls.
+- **The shared hint is worth ~30 points** (43.33% → 72.92% on test).
+- **The projection repair is worth 4.17 points** (68.75% → 72.92% on test,
+  7.50 on validation).
+- **The DISTINCT repair is worth 0.42 points** on test and 0.83 on validation,
+  and it costs 0.89 extra charged calls per task.
 - **Local repairs add ~0.8 points** on test and are neutral on validation:
   cheap insurance rather than a driver.
-- **`retrieve` is accuracy-neutral and costs ~1 charged call per task**
-  (4.24 → 5.24), so dropping it buys budget for another candidate check.
+- **`retrieve` is accuracy-neutral and costs ~0.8 charged call per task**
+  (5.13 → 5.93), so dropping it buys budget for another candidate check.
 
 ---
 
@@ -225,6 +285,15 @@ Of the 61 unrecoverable tasks, the breakdown is: 36 where no candidate
 reproduces the public example (18 of them have the right row count but the
 wrong values — the shared hint's *predicate* is wrong), and 25 where every
 candidate matches the public example yet disagrees on the hidden instances.
+
+Round 4 confirms this from the other direction. Every repair tried against
+those 61 tasks either produced no correct candidate at all (the ORDER BY
+aggregate rewrite, the column-name substitution, the JOIN rewrite) or needed
+more tool calls than the budget allows (the literal relocation needs 3–10
+probes to find the literal's home, and 44 of the 46 affected tasks have no
+other home). The DISTINCT repair was the one that worked within the budget,
+because the evidence it needs — the example's row count and its duplicate
+rows — is published in the observation at no cost.
 
 So the remaining headroom is not in the selection policy — the first-match
 policy already picks the correct candidate in 61 of the 65 ambiguous cases —

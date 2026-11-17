@@ -21,6 +21,7 @@ try:  # repository-root layout
     from submission.schema_utils import parse_schema, validate_column_names
     from submission.column_order import permuted_variants
     from submission.projection import projection_repairs
+    from submission.distinct_repair import distinct_variants
 except ImportError:  # export layout (PYTHONPATH points at this directory)
     from repair_strategies import (  # type: ignore
         HintBasedRepair,
@@ -29,6 +30,7 @@ except ImportError:  # export layout (PYTHONPATH points at this directory)
     from schema_utils import parse_schema, validate_column_names  # type: ignore
     from column_order import permuted_variants  # type: ignore
     from projection import projection_repairs  # type: ignore
+    from distinct_repair import distinct_variants  # type: ignore
 
 
 class SQLRepairAgent:
@@ -42,6 +44,7 @@ class SQLRepairAgent:
         self.use_retrieve = self.config.get("use_retrieve", False)
         self.use_local_repairs = self.config.get("use_local_repairs", True)
         self.use_column_permutation = self.config.get("use_column_permutation", True)
+        self.use_distinct_repair = self.config.get("use_distinct_repair", True)
 
         # Internal state
         self.step_count = 0
@@ -60,7 +63,9 @@ class SQLRepairAgent:
         self.checked_cols: Dict[str, List] = {}
         self.example_rows: List = []
         self.example_cols: List = []
+        self.example_count: Optional[int] = None
         self.pending: List[str] = []
+        self.pending_distinct: List[str] = []
 
     @property
     def _example_is_empty(self) -> bool:
@@ -84,7 +89,9 @@ class SQLRepairAgent:
         self.checked_cols = {}
         self.example_rows = []
         self.example_cols = []
+        self.example_count = None
         self.pending = []
+        self.pending_distinct = []
 
     # ------------------------------------------------------------------ act
 
@@ -101,6 +108,7 @@ class SQLRepairAgent:
             example = observation.get("example") or {}
             self.example_rows = example.get("rows") or []
             self.example_cols = example.get("columns") or []
+            self.example_count = example.get("row_count")
 
         self._update_state_from_history(history)
         return self._decide_action(observation, remaining)
@@ -147,6 +155,10 @@ class SQLRepairAgent:
                         # candidate whose names are in a different order still
                         # deserves a corrected variant.
                         self._queue_empty_example_variant(sql)
+                    # The example's row count says whether DISTINCT was
+                    # applied: too many rows means duplicates were kept, too
+                    # few means rows were collapsed.
+                    self._queue_distinct_variant(sql)
 
     # --------------------------------------------------------------- decide
 
@@ -303,13 +315,22 @@ class SQLRepairAgent:
                 continue
 
             # 2. The next primary candidate.
-            if self.current_candidate_idx >= len(self.candidate_sqls):
-                break
-            candidate = self.candidate_sqls[self.current_candidate_idx]
-            self.current_candidate_idx += 1
-            if candidate.strip() in checked:
+            if self.current_candidate_idx < len(self.candidate_sqls):
+                candidate = self.candidate_sqls[self.current_candidate_idx]
+                self.current_candidate_idx += 1
+                if candidate.strip() in checked:
+                    continue
+                return {"tool": "check", "sql": candidate}
+
+            # 3. The DISTINCT variants, which are a weaker signal and so come
+            #    after every primary candidate.
+            if self.pending_distinct:
+                variant = self.pending_distinct.pop(0)
+                if variant.strip() not in checked:
+                    return {"tool": "check", "sql": variant}
                 continue
-            return {"tool": "check", "sql": candidate}
+
+            break
 
         # Out of budget: submit the best SQL we have seen.
         return {"tool": "submit", "sql": self._pick_submission()}
@@ -342,6 +363,33 @@ class SQLRepairAgent:
                     at = len(self.candidate_sqls)
                 self.candidate_sqls.insert(at, variant)
                 self.pending.append(variant)
+                return
+
+    def _queue_distinct_variant(self, sql: str) -> None:
+        """Queue a variant with DISTINCT added or removed.
+
+        The example publishes its row count, and its rows may contain
+        duplicates. Together they say whether the reference query collapsed
+        duplicates: a candidate that returns more rows than the example kept
+        rows the reference removed, and one that returns fewer collapsed rows
+        the reference kept.
+
+        The variant goes into a queue that is drained only after every primary
+        candidate, and it is NOT added to the candidate list: the list's
+        order is the agent's priority order, and the shared hint has to stay
+        ahead of anything derived from the draft.
+        """
+        if not self.use_distinct_repair:
+            return
+        rows = self.checked_rows.get(sql)
+        if rows is None:
+            return
+        variants = distinct_variants(sql, rows, self.example_rows,
+                                     self.example_count)
+        for variant in variants:
+            if variant and variant not in self.candidate_sqls \
+                    and variant not in self.pending_distinct:
+                self.pending_distinct.append(variant)
                 return
 
     def _queue_projection_variants(self, sql: str) -> None:
