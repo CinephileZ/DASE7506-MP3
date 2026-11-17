@@ -11,7 +11,7 @@ Budget plan (8 charged calls, submit is free):
 strategy, so the call is better spent validating another candidate.
 """
 import json
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence
 
 try:  # repository-root layout
     from submission.repair_strategies import (
@@ -22,6 +22,11 @@ try:  # repository-root layout
     from submission.column_order import permuted_variants
     from submission.projection import projection_repairs
     from submission.distinct_repair import distinct_variants
+    from submission.row_agreement import (
+        column_agreement,
+        permutation_from_agreement,
+        rewrite_projection,
+    )
 except ImportError:  # export layout (PYTHONPATH points at this directory)
     from repair_strategies import (  # type: ignore
         HintBasedRepair,
@@ -31,6 +36,11 @@ except ImportError:  # export layout (PYTHONPATH points at this directory)
     from column_order import permuted_variants  # type: ignore
     from projection import projection_repairs  # type: ignore
     from distinct_repair import distinct_variants  # type: ignore
+    from row_agreement import (  # type: ignore
+        column_agreement,
+        permutation_from_agreement,
+        rewrite_projection,
+    )
 
 
 class SQLRepairAgent:
@@ -64,6 +74,7 @@ class SQLRepairAgent:
         self.example_rows: List = []
         self.example_cols: List = []
         self.example_count: Optional[int] = None
+        self.question: str = ""
         self.pending: List[str] = []
         self.pending_distinct: List[str] = []
 
@@ -90,6 +101,7 @@ class SQLRepairAgent:
         self.example_rows = []
         self.example_cols = []
         self.example_count = None
+        self.question = ""
         self.pending = []
         self.pending_distinct = []
 
@@ -109,6 +121,7 @@ class SQLRepairAgent:
             self.example_rows = example.get("rows") or []
             self.example_cols = example.get("columns") or []
             self.example_count = example.get("row_count")
+            self.question = (observation.get("task") or {}).get("question", "")
 
         self._update_state_from_history(history)
         return self._decide_action(observation, remaining)
@@ -396,12 +409,16 @@ class SQLRepairAgent:
         """Queue projection-reordered variants of a candidate that ran but did
         not reproduce the example.
 
-        Two independent signals decide the target layout:
+        Three independent signals decide the target layout, in order of
+        reliability:
 
-        * the example's published column names, which SQLite derives from the
-          reference query's projection (COUNT(*) -> "count(*)", City -> "City");
-        * the example's published rows, whose cell layout reveals the order
-          when the names do not.
+        1. the example's ROW VALUES: a candidate column whose values agree
+           with an example column is that example column. This works even when
+           the reference used aliases, and it works across different queries
+           that compute the same thing.
+        2. the example's COLUMN NAMES: SQLite names an unaliased projection
+           after its expression (COUNT(*) -> "count(*)", City -> "City").
+        3. the example's rows alone, for a candidate with the same width.
 
         The variant is inserted immediately after its parent so it is checked
         next: the repair is a direct test of "the right values, the wrong
@@ -416,6 +433,7 @@ class SQLRepairAgent:
             return
 
         variants: List[str] = []
+        variants.extend(self._row_agreement_variants(sql, rows))
         variants.extend(permuted_variants(sql, rows, self.example_rows))
         if self.example_cols and cols:
             variants.extend(projection_repairs(
@@ -433,6 +451,30 @@ class SQLRepairAgent:
             at = len(self.candidate_sqls)
         self.candidate_sqls[at:at] = fresh
         self.pending.extend(fresh)
+
+    def _row_agreement_variants(self, sql: str,
+                                rows: Sequence) -> List[str]:
+        """Re-project the candidate so its columns match the example's.
+
+        The example's row values say which candidate column belongs in which
+        example column. This is the strongest of the three signals: it works
+        even when the reference aliased its columns, and it identifies the
+        layout across queries that differ in projection but agree in meaning.
+        """
+        if not self.example_rows or not rows:
+            return []
+        agreement = column_agreement(rows, self.example_rows)
+        if not agreement:
+            return []
+        perm = permutation_from_agreement(agreement, len(rows[0]))
+        if perm is None:
+            return []
+        out = []
+        for strip in (True, False):
+            variant = rewrite_projection(sql, perm, strip_alias=strip)
+            if variant and variant != sql and variant not in out:
+                out.append(variant)
+        return out
 
     def _pick_submission(self) -> str:
         """Rank by the two signals we actually observe.
