@@ -1,8 +1,9 @@
 """SQL repair strategies based on common error patterns."""
 import sqlglot
 from sqlglot import exp
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional, Any, Set, Tuple
 import re
+import difflib
 
 try:  # repository-root layout
     from submission.schema_utils import (
@@ -32,6 +33,119 @@ class RepairStrategy:
         raise NotImplementedError
 
 
+# ---------------------------------------------------------------------------
+# Helper functions for schema-aware fixing
+# ---------------------------------------------------------------------------
+
+def _get_table_variants(table_name: str) -> List[str]:
+    """Generate common plural/singular variants of a table name."""
+    variants = {table_name.lower()}
+    lower = table_name.lower()
+    
+    if lower.endswith('y') and not lower.endswith(('ay', 'ey', 'iy', 'oy', 'uy')):
+        variants.add(lower[:-1] + 'ies')
+    elif lower.endswith('s') or lower.endswith('x') or lower.endswith('z') or lower.endswith('ch') or lower.endswith('sh'):
+        variants.add(lower + 'es')
+    elif lower.endswith('f') or lower.endswith('fe'):
+        variants.add(lower[:-1] + 'ves')
+    else:
+        variants.add(lower + 's')
+    
+    if lower.endswith('ies'):
+        variants.add(lower[:-3] + 'y')
+    elif lower.endswith('es') and (lower.endswith(('ches', 'shes', 'xes', 'zes', 'ses'))):
+        variants.add(lower[:-2])
+    elif lower.endswith('ves'):
+        variants.add(lower[:-3] + 'f')
+        variants.add(lower[:-3] + 'fe')
+    elif lower.endswith('s') and not lower.endswith('ss'):
+        variants.add(lower[:-1])
+    
+    return list(variants)
+
+
+def _find_best_table_match(name: str, schema_tables: Dict) -> Optional[str]:
+    """Find the best matching table name using variants and fuzzy matching."""
+    name_lower = name.lower()
+    
+    if name_lower in schema_tables:
+        return name_lower
+    
+    for table in schema_tables:
+        if name_lower in _get_table_variants(table):
+            return table
+    
+    best_match = None
+    best_score = 0
+    for table in schema_tables:
+        score = difflib.SequenceMatcher(None, name_lower, table).ratio()
+        if score > best_score and score > 0.7:
+            best_score = score
+            best_match = table
+    
+    return best_match
+
+
+def _find_best_column_match(col_name: str, table_name: str, schema_info: Dict) -> Optional[str]:
+    """Find the best matching column name in a table."""
+    if table_name not in schema_info["tables"]:
+        return None
+    
+    available = list(schema_info["tables"][table_name]["columns"].keys())
+    col_lower = col_name.lower()
+    
+    if col_lower in available:
+        return col_lower
+    
+    for avail in available:
+        if col_lower in avail or avail in col_lower:
+            return avail
+    
+    best_match = None
+    best_score = 0
+    for avail in available:
+        score = difflib.SequenceMatcher(None, col_lower, avail).ratio()
+        if score > best_score and score > 0.7:
+            best_score = score
+            best_match = avail
+    
+    return best_match
+
+
+def _fix_column_references(sql: str, schema_info: Dict, table_map: Dict[str, str]) -> str:
+    """Fix column references in SQL using a table name mapping."""
+    new_sql = sql
+    for wrong, correct in table_map.items():
+        pattern = rf'\b{re.escape(wrong)}\.'
+        new_sql = re.sub(pattern, correct + '.', new_sql, flags=re.IGNORECASE)
+        pattern = rf'\b{re.escape(wrong)}\b'
+        new_sql = re.sub(pattern, correct, new_sql, flags=re.IGNORECASE)
+    return new_sql
+
+
+def _fix_all_column_names(sql: str, schema_info: Dict) -> str:
+    """Fix all column names in SQL using schema-aware fuzzy matching."""
+    new_sql = sql
+    
+    # Fix qualified column references: table.column
+    for match in re.finditer(r'\b([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)', new_sql):
+        table_ref = match.group(1)
+        col_ref = match.group(2)
+        
+        actual_table = _find_best_table_match(table_ref, schema_info["tables"])
+        if actual_table and actual_table in schema_info["tables"]:
+            best_col = _find_best_column_match(col_ref, actual_table, schema_info)
+            if best_col and best_col != col_ref:
+                pattern = rf'\b{re.escape(table_ref)}\.{re.escape(col_ref)}\b'
+                new_sql = re.sub(pattern, f'{actual_table}.{best_col}', new_sql, flags=re.IGNORECASE)
+    
+    return new_sql
+
+
+# ---------------------------------------------------------------------------
+# Repair Strategies
+# ---------------------------------------------------------------------------
+
 class MissingJoinRepair(RepairStrategy):
     """Repair missing JOINs based on schema foreign keys."""
     def __init__(self):
@@ -51,34 +165,24 @@ class MissingDistinctRepair(RepairStrategy):
         super().__init__("missing_distinct")
 
     def can_apply(self, observation: Dict, schema_info: Dict, sql: str) -> bool:
-        # Check if it's a COUNT query without DISTINCT
         if "COUNT(" not in sql.upper() or "DISTINCT" in sql.upper():
             return False
-        # Check if there's a JOIN that might cause duplicates
         if "JOIN" not in sql.upper():
             return False
         return True
 
     def apply(self, observation: Dict, schema_info: Dict, sql: str) -> Optional[str]:
-        # Try to add DISTINCT to the primary key of the main table
         try:
             parsed = sqlglot.parse(sql, read="sqlite")[0]
-
-            # Find the main table (first in FROM)
             from_clause = parsed.find(exp.From)
-            if not from_clause:
+            if not from_clause or not hasattr(from_clause.this, 'name'):
                 return None
-
-            main_table = None
-            if hasattr(from_clause.this, 'name'):
-                main_table = from_clause.this.name.lower()
-
-            if main_table and main_table in schema_info["tables"]:
+            main_table = from_clause.this.name.lower()
+            if main_table in schema_info["tables"]:
                 pk_cols = [c for c, info in schema_info["tables"][main_table]["columns"].items()
                           if info.get("pk")]
                 if pk_cols:
                     pk = pk_cols[0]
-                    # Replace COUNT(*) with COUNT(DISTINCT table.pk)
                     new_sql = re.sub(r'COUNT\s*\(\s*\*\s*\)', f'COUNT(DISTINCT {main_table}.{pk})', sql, flags=re.IGNORECASE)
                     return new_sql
         except Exception:
@@ -92,12 +196,10 @@ class WrongWhereRepair(RepairStrategy):
         super().__init__("wrong_where")
 
     def can_apply(self, observation: Dict, schema_info: Dict, sql: str) -> bool:
-        # Check if execution failed with column error
         if observation.get("error"):
             error_msg = str(observation["error"]).lower()
             if "no such column" in error_msg or "unknown column" in error_msg:
                 return True
-        # Check if column validation fails
         errors = validate_column_names(schema_info, sql)
         return len(errors) > 0
 
@@ -106,26 +208,46 @@ class WrongWhereRepair(RepairStrategy):
         if not errors:
             return None
 
-        # Try to fix column names by finding closest match
         try:
-            parsed = sqlglot.parse(sql, read="sqlite")[0]
-
+            # First try: fix qualified column references (table.column)
+            table_map = {}
+            for error in errors:
+                bad_table = error["table"]
+                bad_col = error["column"]
+                
+                if bad_table != "unknown":
+                    correct_table = _find_best_table_match(bad_table, schema_info["tables"])
+                    if correct_table and correct_table != bad_table.lower():
+                        table_map[bad_table] = correct_table
+            
+            if table_map:
+                fixed = _fix_column_references(sql, schema_info, table_map)
+                if fixed != sql:
+                    new_errors = validate_column_names(schema_info, fixed)
+                    if not new_errors:
+                        return fixed
+            
+            # Second try: fix column names using fuzzy matching on all qualified refs
+            fixed = _fix_all_column_names(sql, schema_info)
+            if fixed != sql:
+                new_errors = validate_column_names(schema_info, fixed)
+                if not new_errors:
+                    return fixed
+            
+            # Third try: fix unqualified columns
+            query_tables = extract_tables_from_sql(sql)
+            
             for error in errors:
                 bad_col = error["column"]
-                table = error["table"]
-
-                if table != "unknown" and table in schema_info["tables"]:
-                    available = list(schema_info["tables"][table]["columns"].keys())
-                    # Find closest match (simple substring)
-                    for avail in available:
-                        if bad_col in avail or avail in bad_col:
-                            # Replace column name
-                            new_sql = re.sub(
-                                rf'\b{re.escape(bad_col)}\b',
-                                avail,
-                                sql
-                            )
-                            return new_sql
+                if error["table"] == "unknown":
+                    for t in query_tables:
+                        if t in schema_info["tables"]:
+                            best_col = _find_best_column_match(bad_col, t, schema_info)
+                            if best_col and best_col != bad_col:
+                                new_sql = re.sub(rf'\b{re.escape(bad_col)}\b', best_col, sql)
+                                new_errors = validate_column_names(schema_info, new_sql)
+                                if not new_errors:
+                                    return new_sql
         except Exception:
             pass
         return None
@@ -140,7 +262,6 @@ class MissingGroupByRepair(RepairStrategy):
         return check_aggregation_groupby(sql) == "missing_group_by"
 
     def apply(self, observation: Dict, schema_info: Dict, sql: str) -> Optional[str]:
-        # Find non-aggregated columns in SELECT and add to GROUP BY
         try:
             parsed = sqlglot.parse(sql, read="sqlite")[0]
             select_exprs = []
@@ -149,50 +270,36 @@ class MissingGroupByRepair(RepairStrategy):
                     for expr in node.expressions:
                         select_exprs.append(expr.sql())
 
-            # Identify non-aggregate columns
             non_agg = []
             for expr in select_exprs:
                 if not any(agg in expr.upper() for agg in ["COUNT", "SUM", "AVG", "MIN", "MAX"]):
-                    # It's likely a column
                     non_agg.append(expr)
 
             if non_agg:
                 group_by_str = ", ".join(non_agg)
-                # Add GROUP BY in the right place - after WHERE, before ORDER BY/LIMIT
-                # Use sqlglot to properly insert it
-                from_clause = parsed.find(exp.From)
-                if from_clause:
-                    # Check if there's already a GROUP BY
-                    group = parsed.find(exp.Group)
-                    if not group:
-                        # Build new query with GROUP BY
-                        # This is complex with sqlglot - use string manipulation carefully
-                        upper_sql = sql.upper()
-                        # Find WHERE position
-                        where_pos = upper_sql.find("WHERE")
-                        order_pos = upper_sql.find("ORDER BY")
-                        limit_pos = upper_sql.find("LIMIT")
+                upper_sql = sql.upper()
+                where_pos = upper_sql.find("WHERE")
+                order_pos = upper_sql.find("ORDER BY")
+                limit_pos = upper_sql.find("LIMIT")
 
-                        insert_pos = -1
-                        if where_pos != -1:
-                            # Find end of WHERE clause
-                            # Simple approach: insert before ORDER BY or LIMIT
-                            if order_pos != -1:
-                                insert_pos = order_pos
-                            elif limit_pos != -1:
-                                insert_pos = limit_pos
-                            else:
-                                insert_pos = len(sql)
-                        else:
-                            if order_pos != -1:
-                                insert_pos = order_pos
-                            elif limit_pos != -1:
-                                insert_pos = limit_pos
-                            else:
-                                insert_pos = len(sql)
+                insert_pos = -1
+                if where_pos != -1:
+                    if order_pos != -1:
+                        insert_pos = order_pos
+                    elif limit_pos != -1:
+                        insert_pos = limit_pos
+                    else:
+                        insert_pos = len(sql)
+                else:
+                    if order_pos != -1:
+                        insert_pos = order_pos
+                    elif limit_pos != -1:
+                        insert_pos = limit_pos
+                    else:
+                        insert_pos = len(sql)
 
-                        if insert_pos > 0:
-                            return sql[:insert_pos] + f" GROUP BY {group_by_str}" + sql[insert_pos:]
+                if insert_pos > 0:
+                    return sql[:insert_pos] + f" GROUP BY {group_by_str}" + sql[insert_pos:]
         except Exception:
             pass
         return None
@@ -204,19 +311,13 @@ class JoinConditionRepair(RepairStrategy):
         super().__init__("join_condition")
 
     def can_apply(self, observation: Dict, schema_info: Dict, sql: str) -> bool:
-        # Check if JOINs exist but might have wrong ON conditions
         joins = extract_joins_from_sql(sql)
         if not joins:
             return False
-
-        # Check if execution failed
         if observation.get("error"):
             return True
-
-        # Check if results don't match example
         if observation.get("matches_example") is False:
             return True
-
         return False
 
     def apply(self, observation: Dict, schema_info: Dict, sql: str) -> Optional[str]:
@@ -224,24 +325,17 @@ class JoinConditionRepair(RepairStrategy):
         if not joins:
             return None
 
-        # Try to fix JOIN conditions using schema foreign keys
         try:
             parsed = sqlglot.parse(sql, read="sqlite")[0]
-
             for join_node in parsed.walk():
                 if isinstance(join_node, exp.Join):
                     join_table = join_node.this.name.lower() if hasattr(join_node.this, 'name') else ""
-
-                    # Find matching foreign key
                     for fk in schema_info["foreign_keys"]:
                         if fk["to_table"] == join_table or fk["table"] == join_table:
-                            # Build correct ON condition
                             from_table = fk["table"]
                             to_table = fk["to_table"]
                             from_col = fk["from"]
                             to_col = fk["to_column"]
-
-                            # Create new ON condition
                             new_on = exp.EQ(
                                 this=exp.Column(this=exp.Identifier(this=from_col), table=exp.Identifier(this=from_table)),
                                 expression=exp.Column(this=exp.Identifier(this=to_col), table=exp.Identifier(this=to_table))
@@ -253,34 +347,7 @@ class JoinConditionRepair(RepairStrategy):
         return None
 
 
-class SubqueryRepair(RepairStrategy):
-    """Fix subquery issues (EXISTS vs IN, correlated vs uncorrelated)."""
-    def __init__(self):
-        super().__init__("subquery")
-
-    def can_apply(self, observation: Dict, schema_info: Dict, sql: str) -> bool:
-        # Check if subquery exists and execution failed
-        if "SELECT" in sql[sql.upper().find("FROM"):].upper() and observation.get("error"):
-            return True
-        if observation.get("matches_example") is False and "IN (" in sql.upper():
-            return True
-        return False
-
-    def apply(self, observation: Dict, schema_info: Dict, sql: str) -> Optional[str]:
-        # Try converting IN to EXISTS or vice versa
-        try:
-            if "IN (" in sql.upper() and "NOT IN" not in sql.upper():
-                # Try EXISTS
-                new_sql = re.sub(
-                    r'(\w+)\s+IN\s*\(\s*SELECT\s+.*?\)',
-                    lambda m: f"EXISTS (SELECT 1 FROM {m.group(0)[m.group(0).upper().find('SELECT'):]})",
-                    sql,
-                    flags=re.IGNORECASE | re.DOTALL
-                )
-                return new_sql
-        except Exception:
-            pass
-        return None
+# SubqueryRepair DISABLED - was generating broken SQL
 
 
 class HintBasedRepair(RepairStrategy):
@@ -294,17 +361,13 @@ class HintBasedRepair(RepairStrategy):
     def apply(self, observation: Dict, schema_info: Dict, sql: str) -> Optional[str]:
         hints = observation.get("hints", [])
         if hints:
-            # Try to fix and validate each hint
             for hint in hints:
                 if hint.strip() != sql.strip():
-                    # First try to fix common issues (like pluralization)
                     fixed = self._fix_hint(hint, schema_info)
                     if fixed:
-                        # Validate the fixed hint
                         errors = validate_column_names(schema_info, fixed)
                         if not errors:
                             return fixed
-                    # Also check original
                     errors = validate_column_names(schema_info, hint)
                     if not errors:
                         return hint
@@ -314,30 +377,29 @@ class HintBasedRepair(RepairStrategy):
         """Try to fix a hint that has column/table errors."""
         try:
             new_hint = hint
-
-            # Fix 1: Check for table name issues in column references (pluralization)
-            # e.g., "Cartoons.Channel" -> "Cartoon.Channel"
-            for table_name in schema_info["tables"]:
-                plural = table_name + "s"
-                # Check if plural form is used as table prefix in column references
-                pattern = rf'\b{re.escape(plural)}\.'
-                if re.search(pattern, new_hint, re.IGNORECASE):
-                    # Replace plural with singular in column references
-                    new_hint = re.sub(pattern, table_name + '.', new_hint, flags=re.IGNORECASE)
-
-            # Fix 2: Check for table name in FROM clause
-            for table_name in schema_info["tables"]:
-                plural = table_name + "s"
-                if plural.lower() in new_hint.lower() and table_name.lower() not in new_hint.lower():
-                    # Replace plural with singular
-                    new_hint = re.sub(
-                        rf'\b{re.escape(plural)}\b',
-                        table_name,
-                        new_hint,
-                        flags=re.IGNORECASE
-                    )
-
-            # Validate the fixed hint
+            schema_tables = schema_info["tables"]
+            
+            # Fix table names (pluralization, fuzzy matching)
+            table_map = {}
+            table_refs = set()
+            
+            for match in re.finditer(r'\b([A-Za-z_][A-Za-z0-9_]*)\.\w+', new_hint):
+                table_refs.add(match.group(1))
+            
+            for match in re.finditer(r'\b(?:FROM|JOIN)\s+([A-Za-z_][A-Za-z0-9_]*)', new_hint, re.IGNORECASE):
+                table_refs.add(match.group(1))
+            
+            for ref in table_refs:
+                best_match = _find_best_table_match(ref, schema_tables)
+                if best_match and best_match != ref.lower():
+                    table_map[ref] = best_match
+            
+            if table_map:
+                new_hint = _fix_column_references(new_hint, schema_info, table_map)
+            
+            # Fix column names in qualified references
+            new_hint = _fix_all_column_names(new_hint, schema_info)
+            
             errors = validate_column_names(schema_info, new_hint)
             if not errors:
                 return new_hint
@@ -358,13 +420,20 @@ class RetrievalBasedRepair(RepairStrategy):
         retrieved = observation.get("retrieved", [])
         if not retrieved:
             return None
-
-        # Look at retrieved examples' issue_sql and hints for patterns
-        # This is a simplified version - in practice would do more sophisticated matching
-        for ex in retrieved[:3]:
+        
+        for ex in retrieved[:5]:
+            if "gold_sql" in ex:
+                gold = ex["gold_sql"]
+                errors = validate_column_names(schema_info, gold)
+                if not errors:
+                    return gold
+            
             if "issue_sql" in ex:
-                # Could analyze differences between ex["issue_sql"] and its repair
-                pass
+                candidate = ex["issue_sql"]
+                errors = validate_column_names(schema_info, candidate)
+                if not errors:
+                    return candidate
+        
         return None
 
 
@@ -377,14 +446,14 @@ def get_all_strategies() -> List[RepairStrategy]:
         WrongWhereRepair(),          # Column errors
         MissingGroupByRepair(),      # Aggregation issues
         JoinConditionRepair(),       # Wrong join conditions
-        SubqueryRepair(),            # Subquery issues
         RetrievalBasedRepair(),      # Use similar examples
+        # SubqueryRepair disabled - generates broken SQL
     ]
 
 
 def try_repair(observation: Dict, schema_info: Dict, sql: str, max_attempts: int = 3) -> List[str]:
     """Try multiple repair strategies and return candidate SQLs."""
-    candidates = [sql]  # Original is first candidate
+    candidates = [sql]
     strategies = get_all_strategies()
 
     for strategy in strategies:

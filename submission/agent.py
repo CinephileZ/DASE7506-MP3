@@ -11,7 +11,15 @@ Budget plan (8 charged calls, submit is free):
 strategy, so the call is better spent validating another candidate.
 """
 import json
+import os
+import sys
 from typing import Dict, List, Optional, Sequence
+
+# Ensure the submission directory is in sys.path for local imports
+# This is needed when loaded via importlib.util.spec_from_file_location
+_submission_dir = os.path.dirname(os.path.abspath(__file__))
+if _submission_dir not in sys.path:
+    sys.path.insert(0, _submission_dir)
 
 try:  # repository-root layout
     from submission.repair_strategies import (
@@ -295,14 +303,8 @@ class SQLRepairAgent:
         return [strategies[n] for n in preferred if n in strategies]
 
     def _next_candidate(self, observation: Dict, remaining: int) -> Dict:
-        # A repaired candidate reproduced the public example: stop spending
-        # calls. A matching *draft* deliberately does not short-circuit here;
-        # see `_pick_submission`.
-        #
-        # With an EMPTY example the match carries no information about the
-        # projection, so even a matching candidate is not enough: the hint
-        # still has to be checked, because its column names may be the only
-        # evidence of the reference query's shape.
+        # Original logic: only short-circuit on match for primary candidates
+        # (not for variants in pending), to avoid being misled by public example.
         for sql in self.candidate_sqls:
             if self.checked_match.get(sql):
                 if not self._example_is_empty:
@@ -318,9 +320,6 @@ class SQLRepairAgent:
 
         while remaining > 0:
             # 1. A projection variant queued by the candidate just checked.
-            #    It is the direct test of "right values, wrong column order",
-            #    and it was inserted right after its parent so the ordering
-            #    of the candidate list already reflects that priority.
             if self.pending:
                 variant = self.pending.pop(0)
                 if variant.strip() not in checked:
@@ -490,7 +489,13 @@ class SQLRepairAgent:
         query's projection order is the one the names describe.
         """
         draft = self.original_sql.strip()
+        # Consider ALL checked SQLs, not just candidates
+        all_checked = set(self.checked_ok.keys()) | set(self.checked_match.keys())
         ranked = [s for s in self.candidate_sqls if s.strip() != draft]
+        # Add any checked SQLs not in candidates (e.g., variants from pending)
+        for sql in all_checked:
+            if sql.strip() != draft and sql not in ranked:
+                ranked.append(sql)
         # The draft always comes last.
         ranked.append(self.original_sql)
 
