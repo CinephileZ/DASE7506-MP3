@@ -347,9 +347,6 @@ class JoinConditionRepair(RepairStrategy):
         return None
 
 
-# SubqueryRepair DISABLED - was generating broken SQL
-
-
 class HintBasedRepair(RepairStrategy):
     """Apply repair hints from the shared cache."""
     def __init__(self):
@@ -383,9 +380,11 @@ class HintBasedRepair(RepairStrategy):
             table_map = {}
             table_refs = set()
             
+            # Find all table references in qualified columns
             for match in re.finditer(r'\b([A-Za-z_][A-Za-z0-9_]*)\.\w+', new_hint):
                 table_refs.add(match.group(1))
             
+            # Find table references in FROM/JOIN clauses
             for match in re.finditer(r'\b(?:FROM|JOIN)\s+([A-Za-z_][A-Za-z0-9_]*)', new_hint, re.IGNORECASE):
                 table_refs.add(match.group(1))
             
@@ -403,6 +402,27 @@ class HintBasedRepair(RepairStrategy):
             errors = validate_column_names(schema_info, new_hint)
             if not errors:
                 return new_hint
+            
+            # If still has errors, try more aggressive fixes
+            # Fix unqualified column references
+            for error in errors:
+                if error["table"] == "unknown" and error["column"] != "unknown":
+                    bad_col = error["column"]
+                    query_tables = extract_tables_from_sql(new_hint)
+                    for t in query_tables:
+                        if t in schema_info["tables"]:
+                            best_col = _find_best_column_match(bad_col, t, schema_info)
+                            if best_col and best_col != bad_col:
+                                # Replace unqualified column
+                                new_hint = re.sub(rf'\b{re.escape(bad_col)}\b', best_col, new_hint)
+                                new_errors = validate_column_names(schema_info, new_hint)
+                                if not new_errors:
+                                    return new_hint
+            
+            # Last resort: try original hint as-is if it validates
+            errors = validate_column_names(schema_info, hint)
+            if not errors:
+                return hint
         except Exception:
             pass
         return None
@@ -440,13 +460,14 @@ class RetrievalBasedRepair(RepairStrategy):
 def get_all_strategies() -> List[RepairStrategy]:
     """Get all repair strategies in priority order."""
     return [
-        HintBasedRepair(),           # Highest priority - use shared hints
-        MissingJoinRepair(),         # Most common error
-        MissingDistinctRepair(),     # Second most common
-        WrongWhereRepair(),          # Column errors
-        MissingGroupByRepair(),      # Aggregation issues
-        JoinConditionRepair(),       # Wrong join conditions
-        RetrievalBasedRepair(),      # Use similar examples
+        HintBasedRepair(),                # Highest priority - use shared hints
+        MissingJoinRepair(),              # FK-based missing joins
+        MissingDistinctRepair(),          # DISTINCT for COUNT with JOIN
+        WrongWhereRepair(),               # Column errors
+        MissingGroupByRepair(),           # Aggregation issues
+        JoinConditionRepair(),            # Wrong join conditions
+        RetrievalBasedRepair(),           # Use similar examples
+        # QuestionGuidedJoinRepair disabled - adds wrong tables
         # SubqueryRepair disabled - generates broken SQL
     ]
 

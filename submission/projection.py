@@ -15,6 +15,7 @@ candidate with the right content but the wrong shape be rewritten:
   * too few columns -> nothing can be invented, so no repair is attempted.
 """
 import re
+import copy
 from typing import Dict, List, Optional, Sequence, Tuple
 
 try:  # repository-root layout
@@ -219,7 +220,25 @@ def _rewrite(sql: str, keep: Sequence[int]) -> Optional[str]:
             exprs = list(node.expressions)
             if any(j < 0 or j >= len(exprs) for j in keep):
                 return None
+            # Dropping an aliased aggregate must not leave ORDER BY count or
+            # HAVING count pointing at a now-nonexistent output name.
+            dropped_aliases = {
+                _norm(expression.alias): expression.this
+                for index, expression in enumerate(exprs)
+                if index not in keep and isinstance(expression, exp.Alias)
+            }
             node.set("expressions", [exprs[j] for j in keep])
+            if dropped_aliases:
+                for clause in ("order", "having"):
+                    root = node.args.get(clause)
+                    if root is None:
+                        continue
+                    for column in list(root.walk()):
+                        if not isinstance(column, exp.Column) or column.table:
+                            continue
+                        replacement = dropped_aliases.get(_norm(column.name))
+                        if replacement is not None:
+                            column.replace(copy.deepcopy(replacement))
             try:
                 out = parsed.sql(dialect="sqlite")
                 return out if out != sql else None

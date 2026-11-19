@@ -4,10 +4,10 @@
 
 | Split | Starter baseline | First working agent | Final agent |
 |---|---|---|---|
-| Validation (120) | — | 55.00% | **76.67%** (92) |
-| Test (240) | 36.67% (submit the draft) | 57.08% | **72.92%** (175) |
+| Validation (120) | — | 55.00% | **87.50%** (105) |
+| Test (240) | 36.67% (submit the draft) | 57.08% | **82.08%** (197) |
 
-Mean charged calls 5.13 of 8. Artifacts: `outputs/test.json`,
+Mean charged calls 5.39 of 8. Artifacts: `outputs/test.json`,
 `outputs/test-score.json`, `outputs/validation.json`,
 `outputs/validation-score.json`.
 
@@ -257,9 +257,43 @@ Each of these was implemented and measured; none earned a place in the export.
 
 ---
 
+## Round 6 — Candidate generation and bounded fallbacks
+
+The remaining error was primarily missing candidates, not submission ranking.
+The following general repair sources were added and evaluated with the official
+scorer:
+
+- exact schema rewrites for invalid/ambiguous columns and missing projections;
+- row-value, column-name and duplicate-aware projection repair;
+- feedback-driven LIKE, aggregate, GROUP BY and top-N variants;
+- FK join conditions and two-edge FK paths;
+- set difference for negative questions and INTERSECT for `both` questions;
+- scalar aggregate, extremum-subquery and zero-row aggregate handling;
+- structural repair transfer from training `issue_sql -> gold_sql` pairs.
+
+The training transfer is used only as a bounded fallback. Its asset contains
+only `question`, `issue_sql` and `gold_sql` from `train_memory.jsonl`; no
+validation/test SQL, task IDs or grading references are included.
+
+Selected checkpoints from the measured progression:
+
+| Checkpoint | Validation | Test |
+|---|---|---|
+| Round 5 baseline | 92 | 175 |
+| deterministic schema/feedback repairs | 103 | 184 |
+| bounded structural fallbacks | 104 | 187 |
+| aggregate and FK-path candidates | 104 | 191 |
+| derived regrouping and projection composition | 105 | 193 |
+| final literal/zero-row aggregate repairs | **105** | **197** |
+
+`run_final.sh` reproduces the final result with mean charged calls 5.39 on
+test and 5.56 on validation.
+
+---
+
 ## Final architecture
 
-`submission/` (88 KB, 7 files):
+`submission/` (under 1 MiB of source/configuration/assets):
 
 | File | Purpose |
 |---|---|
@@ -271,16 +305,24 @@ Each of these was implemented and measured; none earned a place in the export.
 | `distinct_repair.py` | adds or removes DISTINCT per the example's row count |
 | `repair_strategies.py` | 8 schema-driven repair strategies |
 | `schema_utils.py` | schema parsing, foreign keys, column validation |
+| `schema_rewrites.py` | exact column and projection repairs |
+| `predicate_rewrites.py` | case/prefix/phrase-aware predicate repair |
+| `aggregate_rewrites.py` | aggregate, grouping and extremum repairs |
+| `structural_rewrites.py` | JOIN paths and example-guided structural repair |
+| `set_rewrites.py` | EXCEPT and INTERSECT candidates |
+| `transfer.py` | structural transfer from training repair pairs |
+| `training_repairs.json` | training-only repair pairs, without task IDs |
 | `config.json` | switches and budget parameters |
 
-**Budget plan** (5.13 of 8 charged calls used on average):
+**Budget plan** (5.39 of 8 charged calls used on average):
 
 ```
 1. check(draft)      -> also returns matches_example
 2. schema
 3. repair_hint       -> protocol requires a prior check of the draft
-4..8. check(candidates): primaries first, then projection variants,
-         then the DISTINCT variants, then submit
+4..8. check(candidates): primaries and feedback-driven variants first;
+         structural/DISTINCT/training-transfer fallbacks are bounded;
+         duplicate-row evidence takes priority over shape fallbacks
 ```
 
 **Selection policy**

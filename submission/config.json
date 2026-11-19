@@ -5,5 +5,6 @@
   "use_retrieve": false,
   "use_local_repairs": true,
   "use_column_permutation": true,
-  "use_distinct_repair": true
+  "use_distinct_repair": true,
+  "use_training_transfer": true
 }
