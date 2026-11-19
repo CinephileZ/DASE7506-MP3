@@ -119,54 +119,6 @@ def left_join_coalesce_variant(sql: str, question: str) -> Optional[str]:
         return None
 
 
-def foreign_key_join_variants(sql: str, schema_info: Dict) -> List[str]:
-    """Replace a JOIN condition with the declared FK between the same tables."""
-    parsed = _parse(sql)
-    if not isinstance(parsed, exp.Select):
-        return []
-    tables = _tables(parsed)
-    references = {
-        table.name.lower(): table.alias or table.name
-        for table in tables
-    }
-    out = []
-    for join in parsed.walk():
-        if not isinstance(join, exp.Join) or not isinstance(join.this, exp.Table):
-            continue
-        right = join.this.name.lower()
-        for left in [table.name.lower() for table in tables if table.name.lower() != right]:
-            for foreign_key in schema_info.get("foreign_keys", []):
-                endpoints = {foreign_key["table"], foreign_key["to_table"]}
-                if endpoints != {left, right}:
-                    continue
-                if foreign_key["table"] not in references \
-                        or foreign_key["to_table"] not in references:
-                    continue
-                from_reference = references[foreign_key["table"]]
-                to_reference = references[foreign_key["to_table"]]
-                condition = exp.EQ(
-                    this=exp.column(foreign_key["from"], table=from_reference),
-                    expression=exp.column(foreign_key["to_column"], table=to_reference),
-                )
-                current = join.args.get("on")
-                if current and current.sql(dialect="sqlite") == condition.sql(dialect="sqlite"):
-                    continue
-                query = copy.deepcopy(parsed)
-                target = next(
-                    node for node in query.walk()
-                    if isinstance(node, exp.Join) and isinstance(node.this, exp.Table)
-                    and node.this.name.lower() == right
-                )
-                target.set("on", condition)
-                try:
-                    candidate = query.sql(dialect="sqlite")
-                except Exception:
-                    continue
-                if candidate != sql and candidate not in out:
-                    out.append(candidate)
-    return out[:3]
-
-
 def foreign_key_bridge_variants(sql: str, schema_info: Dict) -> List[str]:
     """Replace a direct JOIN with a two-edge FK path through one middle table."""
     parsed = _parse(sql)
@@ -235,73 +187,6 @@ def foreign_key_bridge_variants(sql: str, schema_info: Dict) -> List[str]:
     return out[:2]
 
 
-def direct_fk_shortcut_variants(sql: str, schema_info: Dict) -> List[str]:
-    """Replace a multi-join path by a declared direct FK between its endpoints."""
-    parsed = _parse(sql)
-    if not isinstance(parsed, exp.Select) or len(_tables(parsed)) < 3:
-        return []
-    tables = _tables(parsed)
-    out = []
-    for left_table in tables:
-        for right_table in tables:
-            if left_table is right_table:
-                continue
-            left, right = left_table.name.lower(), right_table.name.lower()
-            foreign_key = next((fk for fk in schema_info.get("foreign_keys", [])
-                                if {fk["table"], fk["to_table"]} == {left, right}), None)
-            if foreign_key is None:
-                continue
-            kept = {left, right}
-            query = copy.deepcopy(parsed)
-            left_ref = left_table.alias or left_table.name
-            right_ref = right_table.alias or right_table.name
-            references = {left: left_ref, right: right_ref}
-            query.set("from", exp.From(this=copy.deepcopy(left_table)))
-            condition = exp.EQ(
-                this=exp.column(foreign_key["from"],
-                                table=references[foreign_key["table"]]),
-                expression=exp.column(foreign_key["to_column"],
-                                      table=references[foreign_key["to_table"]]),
-            )
-            query.set("joins", [exp.Join(
-                this=copy.deepcopy(right_table), kind="INNER", on=condition,
-            )])
-            valid = True
-            for column in query.walk():
-                if not isinstance(column, exp.Column):
-                    continue
-                name = column.name.lower()
-                current = column.table.lower() if column.table else ""
-                current_table = next(
-                    (table.name.lower() for table in tables
-                     if (table.alias or table.name).lower() == current),
-                    current,
-                )
-                if current_table in kept \
-                        and name in schema_info["tables"][current_table]["columns"]:
-                    destinations = [current_table]
-                else:
-                    destinations = [table for table in kept
-                                    if name in schema_info["tables"][table]["columns"]]
-                if len(destinations) != 1:
-                    valid = False
-                    break
-                destination = destinations[0]
-                column.set("table", exp.to_identifier(references[destination]))
-                column.set("this", exp.to_identifier(
-                    schema_info["tables"][destination]["columns"][name]["name"]
-                ))
-            if not valid:
-                continue
-            try:
-                candidate = query.sql(dialect="sqlite")
-            except Exception:
-                continue
-            if candidate != sql and candidate not in out:
-                out.append(candidate)
-    return out[:3]
-
-
 def regroup_derived_aggregate_variant(sql: str) -> Optional[str]:
     """Move a derived table's COUNT/GROUP BY/ORDER BY to the outer query."""
     parsed = _parse(sql)
@@ -335,7 +220,6 @@ def regroup_derived_aggregate_variant(sql: str) -> Optional[str]:
         if derived.alias:
             table.set("alias", exp.TableAlias(this=exp.to_identifier(derived.alias)))
         join.set("this", table)
-        join.set("on", join.args.get("on"))
         parsed.set("group", exp.Group(expressions=grouping))
         parsed.set("order", exp.Order(expressions=[exp.Ordered(
             this=exp.Count(this=exp.Star()), desc=ordered.args.get("desc"),

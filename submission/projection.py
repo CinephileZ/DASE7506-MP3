@@ -16,7 +16,7 @@ candidate with the right content but the wrong shape be rewritten:
 """
 import re
 import copy
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 try:  # repository-root layout
     import sqlglot
@@ -165,45 +165,6 @@ def _match_by_names(example_cols: Sequence[str],
     return [p for p in perm]
 
 
-def _match_by_values(example_rows: Sequence[Sequence],
-                     candidate_rows: Sequence[Sequence],
-                     ncols: int) -> Optional[List[int]]:
-    """Infer the layout from which cells line up with the example's rows."""
-    if not candidate_rows or not example_rows:
-        return None
-    votes: Dict[int, Dict[int, int]] = {}
-    for er in example_rows[:8]:
-        ecells = _cells(er)
-        if len(ecells) != ncols:
-            return None
-        target = frozenset(ecells)
-        for cr in candidate_rows[:8]:
-            ccells = _cells(cr)
-            if len(ccells) != ncols or frozenset(ccells) != target:
-                continue
-            for k, ev in enumerate(ecells):
-                for j, cv in enumerate(ccells):
-                    if cv == ev:
-                        votes.setdefault(k, {})
-                        votes[k][j] = votes[k].get(j, 0) + 1
-                        break
-    if len(votes) < ncols:
-        return None
-    perm: List[int] = []
-    used = set()
-    for k in range(ncols):
-        tally = votes.get(k)
-        if not tally:
-            return None
-        ranked = sorted(tally.items(), key=lambda kv: (-kv[1], kv[0]))
-        pick = next((j for j, _ in ranked if j not in used), None)
-        if pick is None:
-            return None
-        perm.append(pick)
-        used.add(pick)
-    return perm
-
-
 def _rewrite(sql: str, keep: Sequence[int]) -> Optional[str]:
     """Rewrite the projection to select, in order, the original columns `keep`."""
     if sqlglot is None or not keep:
@@ -273,8 +234,6 @@ def projection_repairs(sql: str, example_cols: Sequence[str],
     if have == target and target > 1:
         # same width: only the order can be wrong
         perm = _match_by_names(example_cols, cand_aliased, cand_expr, cand_bare)
-        if perm is None:
-            perm = _match_by_values(example_rows, candidate_rows, target)
         if perm is not None and perm != list(range(target)):
             add(_rewrite(sql, perm))
 

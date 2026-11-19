@@ -11,7 +11,7 @@ import json
 import os
 import sys
 import re
-from typing import Dict, List, Optional, Sequence, Set
+from typing import Dict, List, Optional, Sequence
 
 # Ensure the submission directory is in sys.path for local imports
 _submission_dir = os.path.dirname(os.path.abspath(__file__))
@@ -23,31 +23,25 @@ try:  # repository-root layout
         HintBasedRepair,
         get_all_strategies,
     )
-    from submission.schema_utils import parse_schema, validate_column_names, find_missing_joins
-    from submission.column_order import permuted_variants
+    from submission.schema_utils import parse_schema, validate_column_names
     from submission.projection import projection_repairs
     from submission.distinct_repair import distinct_variants, example_has_duplicates
     from submission.schema_rewrites import (
-        complete_projection, projection_signatures, qualify_ambiguous_columns,
-        relocate_invalid_columns,
+        projection_signatures,
     )
     from submission.predicate_rewrites import loosen_string_predicates, question_phrase_variants
-    from submission.set_rewrites import intersect_variants, negative_except_variant
     from submission.aggregate_rewrites import (
-        average_filter_variant, count_variants, global_aggregate_variants,
-        count_column_distinct_variants, count_star_variants,
-        group_by_projection_variants, semantic_count_variants,
+        global_aggregate_variants, count_star_variants,
+        group_by_projection_variants,
         extreme_subquery_variant, total_casualty_variant,
-        identifier_group_variant,
     )
     from submission.structural_rewrites import (
         drop_join_variants, drop_where_variant, inner_join_variant,
-        foreign_key_bridge_variants, foreign_key_join_variants,
+        foreign_key_bridge_variants,
         limit_one_variant, project_from_example,
-        direct_fk_shortcut_variants, left_join_coalesce_variant,
+        left_join_coalesce_variant,
         regroup_derived_aggregate_variant,
     )
-    from submission.transfer import TrainingTransfer
     from submission.row_agreement import (
         column_agreement,
         permutation_from_agreement,
@@ -58,31 +52,25 @@ except ImportError:  # export layout (PYTHONPATH points at this directory)
         HintBasedRepair,
         get_all_strategies,
     )
-    from schema_utils import parse_schema, validate_column_names, find_missing_joins  # type: ignore
-    from column_order import permuted_variants  # type: ignore
+    from schema_utils import parse_schema, validate_column_names  # type: ignore
     from projection import projection_repairs  # type: ignore
     from distinct_repair import distinct_variants, example_has_duplicates  # type: ignore
     from schema_rewrites import (  # type: ignore
-        complete_projection, projection_signatures, qualify_ambiguous_columns,
-        relocate_invalid_columns,
+        projection_signatures,
     )
     from predicate_rewrites import loosen_string_predicates, question_phrase_variants  # type: ignore
-    from set_rewrites import intersect_variants, negative_except_variant  # type: ignore
     from aggregate_rewrites import (  # type: ignore
-        average_filter_variant, count_variants, global_aggregate_variants,
-        count_column_distinct_variants, count_star_variants,
-        group_by_projection_variants, semantic_count_variants,
+        global_aggregate_variants, count_star_variants,
+        group_by_projection_variants,
         extreme_subquery_variant, total_casualty_variant,
-        identifier_group_variant,
     )
     from structural_rewrites import (  # type: ignore
         drop_join_variants, drop_where_variant, inner_join_variant,
-        foreign_key_bridge_variants, foreign_key_join_variants,
+        foreign_key_bridge_variants,
         limit_one_variant, project_from_example,
-        direct_fk_shortcut_variants, left_join_coalesce_variant,
+        left_join_coalesce_variant,
         regroup_derived_aggregate_variant,
     )
-    from transfer import TrainingTransfer  # type: ignore
     from row_agreement import (  # type: ignore
         column_agreement,
         permutation_from_agreement,
@@ -95,18 +83,6 @@ def _norm_sql(sql: str) -> str:
     return re.sub(r'\s+', ' ', sql.strip())
 
 
-_TRANSFER = None
-
-
-def _training_transfer():
-    global _TRANSFER
-    if _TRANSFER is None:
-        path = os.path.join(_submission_dir, "training_repairs.json")
-        with open(path, "r", encoding="utf-8") as handle:
-            _TRANSFER = TrainingTransfer(json.load(handle))
-    return _TRANSFER
-
-
 class SQLRepairAgent:
     """Stateful agent that repairs SQL through a perceive-plan-act loop."""
 
@@ -115,30 +91,26 @@ class SQLRepairAgent:
         self.max_tool_calls = self.config.get("max_tool_calls", 8)
         self.max_candidates = self.config.get("max_candidates", 5)
         self.use_hints = self.config.get("use_hints", True)
-        self.use_retrieve = self.config.get("use_retrieve", False)
         self.use_local_repairs = self.config.get("use_local_repairs", True)
-        self.use_column_permutation = self.config.get("use_column_permutation", True)
+        self.use_projection_repair = self.config.get("use_projection_repair", True)
         self.use_distinct_repair = self.config.get("use_distinct_repair", True)
-        self.use_schema_rewrites = self.config.get("use_schema_rewrites", True)
-        self.use_training_transfer = self.config.get("use_training_transfer", False)
         self.use_predicate_rewrites = self.config.get("use_predicate_rewrites", True)
         self.use_count_rewrites = self.config.get("use_count_rewrites", True)
-        self.use_count_distinct_rewrites = self.config.get("use_count_distinct_rewrites", False)
-        self.transfer_before_distinct = self.config.get("transfer_before_distinct", True)
-        self.use_semantic_count_rewrites = self.config.get("use_semantic_count_rewrites", False)
+        self.use_aggregate_repairs = self.config.get("use_aggregate_repairs", True)
+        self.use_structural_repairs = self.config.get("use_structural_repairs", True)
+        self.use_execution_feedback = self.config.get("use_execution_feedback", True)
+        # How the final query is chosen among the checked candidates.
+        # "match_first": the first candidate that reproduces the example.
+        # "executed_only": the first candidate that merely ran without error.
+        self.submission_policy = self.config.get("submission_policy", "match_first")
 
         # Internal state
-        self.step_count = 0
         self.phase = "initial"
-        self.observation_history = []
         self.schema_info = None
         self.original_sql = None
         self.candidate_sqls = []
         self.current_candidate_idx = 0
         self.hints = None
-        self.retrieved = None
-        self.original_ok = None
-        self.original_match = None
         self.checked_ok: Dict[str, bool] = {}
         self.checked_match: Dict[str, bool] = {}
         self.checked_rows: Dict[str, List] = {}
@@ -153,7 +125,6 @@ class SQLRepairAgent:
         self.question: str = ""
         self.pending: List[str] = []
         self.pending_distinct: List[str] = []
-        self.transfer_candidates: Optional[List[str]] = None
         self.fallback_shape: List[str] = []
 
     @property
@@ -162,17 +133,12 @@ class SQLRepairAgent:
 
     def reset(self):
         """Reset agent state for a new task."""
-        self.step_count = 0
         self.phase = "initial"
-        self.observation_history = []
         self.schema_info = None
         self.original_sql = None
         self.candidate_sqls = []
         self.current_candidate_idx = 0
         self.hints = None
-        self.retrieved = None
-        self.original_ok = None
-        self.original_match = None
         self.checked_ok = {}
         self.checked_match = {}
         self.checked_rows = {}
@@ -186,15 +152,11 @@ class SQLRepairAgent:
         self.question = ""
         self.pending = []
         self.pending_distinct = []
-        self.transfer_candidates = None
         self.fallback_shape = []
 
     # ------------------------------------------------------------------ act
 
     def act(self, observation: Dict) -> Dict:
-        self.step_count += 1
-        self.observation_history.append(observation)
-
         remaining = observation.get("remaining", self.max_tool_calls)
         issue_sql = observation.get("issue_sql", "")
         history = observation.get("history", [])
@@ -219,8 +181,6 @@ class SQLRepairAgent:
                 self.schema_info = parse_schema(obs)
             elif tool == "repair_hint":
                 self.hints = obs
-            elif tool == "retrieve":
-                self.retrieved = obs
             elif tool == "check" and isinstance(obs, dict):
                 sql = event.get("sql")
                 norm_sql = _norm_sql(sql)
@@ -234,9 +194,10 @@ class SQLRepairAgent:
                     self.checked_rows[norm_sql] = obs.get("rows") or []
                     self.checked_cols[norm_sql] = obs.get("columns") or []
                     self.checked_count[norm_sql] = obs.get("row_count") or 0
-                if norm_sql == _norm_sql(self.original_sql):
-                    self.original_ok = obs.get("ok")
-                    self.original_match = obs.get("matches_example")
+                if not self.use_execution_feedback:
+                    # Without feedback-driven repair the agent only compares
+                    # its candidates against the published example.
+                    continue
                 # Queue variants for candidates that ran but didn't match
                 if obs.get("ok"):
                     if not obs.get("matches_example"):
@@ -252,7 +213,8 @@ class SQLRepairAgent:
                     elif self._example_is_empty:
                         self._queue_empty_example_variant(sql)
                     self._queue_distinct_variant(sql)
-                    self._queue_global_aggregate_variant(sql)
+                    if self.use_aggregate_repairs:
+                        self._queue_global_aggregate_variant(sql)
                     if self.use_count_rewrites:
                         self._queue_count_variants(sql)
                 if not obs.get("matches_example"):
@@ -261,27 +223,32 @@ class SQLRepairAgent:
     # --------------------------------------------------------------- decide
 
     def _decide_action(self, observation: Dict, remaining: int) -> Dict:
+        # The protocol allows 8 charged calls; the agent may impose a tighter
+        # self-cap to measure what the extra budget is worth. `remaining`
+        # counts down, so the cap is applied against the number of charged
+        # calls the agent has already made.
+        made = sum(1 for event in observation.get("history", [])
+                   if event.get("tool") != "submit")
+        remaining = min(remaining, self.max_tool_calls - made)
+
         # 1. Validate the original draft
         if self.phase == "initial":
             self.phase = "schema"
-            return {"tool": "check", "sql": self.original_sql}
+            if remaining > 0:
+                return {"tool": "check", "sql": self.original_sql}
+            return {"tool": "submit", "sql": self.original_sql}
 
         # 2. Schema is needed to validate and repair candidates
         if self.phase == "schema":
-            self.phase = "retrieve" if self.use_retrieve else "hint"
-            return {"tool": "schema"}
-
-        # 3. Optional retrieval
-        if self.phase == "retrieve":
             self.phase = "hint"
-            task = observation.get("task", {})
-            query = f"{task.get('question', '')} {self.original_sql}"
-            return {"tool": "retrieve", "query": query[:2000]}
+            if remaining > 0:
+                return {"tool": "schema"}
+            return self._next_candidate(observation, remaining)
 
         # 4. Repair hints (may only be requested after checking the draft)
         if self.phase == "hint":
             self.phase = "repair"
-            if self.use_hints:
+            if self.use_hints and remaining > 0:
                 return {"tool": "repair_hint"}
             return self._next_candidate(observation, remaining)
 
@@ -336,65 +303,43 @@ class SQLRepairAgent:
 
         # 2. Schema-consistent variant of the leading hint
         if self.use_hints and filtered_hints:
-            if not self._example_is_empty:
-                for candidate in direct_fk_shortcut_variants(self.original_sql, self.schema_info or {}):
-                    add(candidate)
             fixed_hint = HintBasedRepair()._fix_hint(filtered_hints[0], self.schema_info)
             if fixed_hint:
                 add(fixed_hint, schema_gate=True)
             for source in filtered_hints[:1]:
-                add(extreme_subquery_variant(source, self.question))
-                add(total_casualty_variant(source, self.question))
-                add(left_join_coalesce_variant(source, self.question))
-                for candidate in question_phrase_variants(source, self.question):
-                    add(candidate)
-                for candidate in foreign_key_bridge_variants(source, self.schema_info or {}):
-                    constructed = project_from_example(candidate, self.example_cols, self.schema_info or {})
-                    if constructed:
-                        add(identifier_group_variant(constructed, self.schema_info or {}))
-                    add(constructed)
-                    add(candidate)
-                inner = inner_join_variant(source)
-                if inner:
-                    add(project_from_example(inner, self.example_cols, self.schema_info or {}))
-                    add(inner)
-                if "HAVING" in source.upper() and re.search(
-                        r"\b(?:at least|more than|above|over)\b", self.question, re.I):
-                    add(drop_where_variant(source))
-                add(regroup_derived_aggregate_variant(source))
-                if re.search(r"\bORDER\s+BY\b", source, re.I) \
+                if self.use_aggregate_repairs:
+                    add(extreme_subquery_variant(source, self.question))
+                    add(total_casualty_variant(source, self.question))
+                    add(left_join_coalesce_variant(source, self.question))
+                if self.use_predicate_rewrites:
+                    for candidate in question_phrase_variants(source, self.question):
+                        add(candidate)
+                if self.use_structural_repairs:
+                    for candidate in foreign_key_bridge_variants(source, self.schema_info or {}):
+                        constructed = project_from_example(candidate, self.example_cols, self.schema_info or {})
+                        add(constructed)
+                        add(candidate)
+                    inner = inner_join_variant(source)
+                    if inner:
+                        add(project_from_example(inner, self.example_cols, self.schema_info or {}))
+                        add(inner)
+                    if "HAVING" in source.upper() and re.search(
+                            r"\b(?:at least|more than|above|over)\b", self.question, re.I):
+                        add(drop_where_variant(source))
+                if self.use_aggregate_repairs:
+                    add(regroup_derived_aggregate_variant(source))
+                if self.use_structural_repairs \
+                        and re.search(r"\bORDER\s+BY\b", source, re.I) \
                         and re.search(r"\bLIMIT\s+1\b", source, re.I):
                     for candidate in drop_join_variants(source, self.schema_info or {}):
                         add(candidate)
                 if len(set(self.example_cols)) < len(self.example_cols):
                     add(project_from_example(source, self.example_cols, self.schema_info or {}))
 
-        # 3. Set difference is a reliable shape for "never" and "not living"
-        # questions where a predicate inside a JOIN is not sufficient.
-        if re.search(r"\b(?:never|not|without)\b", self.question, re.IGNORECASE) \
-                and not re.search(r"\bnot only\b", self.question, re.IGNORECASE):
-            for source in filtered_hints[:1] or [self.original_sql]:
-                add(negative_except_variant(source))
-        if re.search(r"\bboth\b", self.question, re.IGNORECASE):
-            for source in filtered_hints[:1] or [self.original_sql]:
-                for candidate in intersect_variants(source):
-                    add(candidate)
-
-        for source in filtered_hints[:1] or [self.original_sql]:
-            add(average_filter_variant(source, self.original_sql, self.question))
-
-        # 4. Deterministic rewrites using exact schema evidence and the
-        # example's published projection.
-        if self.use_schema_rewrites and self.schema_info:
-            for source in filtered_hints[:1] or [self.original_sql]:
-                add(relocate_invalid_columns(source, self.schema_info))
-                add(qualify_ambiguous_columns(source, self.schema_info))
-                add(complete_projection(source, self.example_cols, self.schema_info))
-
-        # 5. Local repairs of the draft
+        # 4. Local repairs of the draft
         if self.use_local_repairs and self.schema_info:
             obs = {"error": None, "matches_example": False,
-                   "hints": None, "retrieved": self.retrieved, "question": self.question}
+                   "hints": None, "question": self.question}
             for strategy in self._ordered_strategies():
                 if len(out) >= self.max_candidates - 1:
                     break
@@ -405,52 +350,33 @@ class SQLRepairAgent:
                 except Exception:
                     continue
 
-        # 6. The draft is the last resort
+        # 5. The draft is the last resort
         add(self.original_sql, allow_draft=True)
 
         return out[: self.max_candidates]
 
-    @staticmethod
-    def _ordered_strategies():
+    def _ordered_strategies(self):
         """Repair strategies by measured unique coverage on the validation split."""
-        preferred = ["join_condition", "missing_join", "missing_distinct",
-                     "missing_group_by", "wrong_where", "subquery",
-                     "retrieval_based"]
+        preferred = ["join_condition"]
         strategies = {s.name: s for s in get_all_strategies()}
         return [strategies[n] for n in preferred if n in strategies]
-
-    def _original_has_validation_errors(self) -> bool:
-        """Check if the original SQL has schema validation errors."""
-        if not self.schema_info:
-            return False
-        errors = validate_column_names(self.schema_info, self.original_sql)
-        return len(errors) > 0
-
-    def _count_validation_errors(self, sql: str) -> int:
-        """Count validation errors for a SQL."""
-        if not self.schema_info:
-            return 0
-        errors = validate_column_names(self.schema_info, sql)
-        return len(errors)
-
-    def _has_missing_joins(self, sql: str) -> bool:
-        """Check if SQL has missing joins based on schema foreign keys."""
-        if not self.schema_info:
-            return False
-        missing = find_missing_joins(self.schema_info, sql)
-        return len(missing) > 0
 
     def _next_candidate(self, observation: Dict, remaining: int) -> Dict:
         draft_norm = _norm_sql(self.original_sql)
 
-        for sql in self.candidate_sqls:
-            if self.checked_match.get(_norm_sql(sql)):
-                if not self._example_is_empty:
-                    if self.schema_info and not validate_column_names(self.schema_info, sql):
-                        return {"tool": "submit", "sql": sql}
-                    if _norm_sql(sql) != draft_norm:
-                        return {"tool": "submit", "sql": sql}
-                break
+        if self.submission_policy == "match_first":
+            for sql in self.candidate_sqls:
+                if self.checked_match.get(_norm_sql(sql)):
+                    if not self._example_is_empty:
+                        if self.schema_info and not validate_column_names(self.schema_info, sql):
+                            return {"tool": "submit", "sql": sql}
+                        if _norm_sql(sql) != draft_norm:
+                            return {"tool": "submit", "sql": sql}
+                    break
+        elif self.submission_policy == "executed_only":
+            # No early exit on a match: keep spending the budget on further
+            # candidates and let the final ranking choose among them.
+            pass
 
         if not self.candidate_sqls and self.schema_info:
             self.candidate_sqls = self._build_candidates()
@@ -497,32 +423,13 @@ class SQLRepairAgent:
                     return {"tool": "check", "sql": variant}
                 continue
 
-            # 5. Training-derived repairs are a fallback only. Keeping them
-            # out of the primary pool prevents them from displacing a raw hint
-            # or a deterministic repair that already works.
-            if self.use_training_transfer:
-                if self.transfer_candidates is None:
-                    transfer = _training_transfer()
-                    self.transfer_candidates = []
-                    sources = [self.original_sql] + list(self.hints or [])[:1]
-                    for source in sources:
-                        for candidate in transfer.candidates(source, self.question, limit=3):
-                            if not any(_norm_sql(candidate) == _norm_sql(item)
-                                       for item in self.transfer_candidates):
-                                self.transfer_candidates.append(candidate)
-                if self.transfer_candidates:
-                    candidate = self.transfer_candidates.pop(0)
-                    if _norm_sql(candidate) not in checked:
-                        return {"tool": "check", "sql": candidate}
-                    continue
-
             break
 
         # Out of budget: submit the best SQL we have seen
         return {"tool": "submit", "sql": self._pick_submission()}
 
     def _queue_empty_example_variant(self, sql: str) -> None:
-        if not self.use_column_permutation:
+        if not self.use_projection_repair:
             return
         norm_sql = _norm_sql(sql)
         cols = self.checked_cols.get(norm_sql)
@@ -617,8 +524,7 @@ class SQLRepairAgent:
         if "COUNT(*)" not in sql.upper():
             variants += drop_join_variants(sql, schema)
         literals = re.findall(r"'([^']+)'", sql)
-        if any(literal.lower() not in self.question.lower() for literal in literals) \
-                and all(literal.lower() not in self.question.lower() for literal in literals):
+        if all(literal.lower() not in self.question.lower() for literal in literals):
             variants += global_aggregate_variants(sql, schema, drop_filters=True)
         fresh = [variant for variant in variants
                  if _norm_sql(variant) not in self.checked_ok
@@ -629,13 +535,6 @@ class SQLRepairAgent:
         if self._example_is_empty:
             return
         variants = count_star_variants(sql)
-        if self.use_count_distinct_rewrites:
-            variants += count_column_distinct_variants(sql)
-        if self.use_semantic_count_rewrites:
-            variants += semantic_count_variants(
-                sql, self.schema_info or {"tables": {}}, self.question,
-            )
-            variants += group_by_projection_variants(sql)
         fresh = []
         for variant in variants:
             norm_variant = _norm_sql(variant)
@@ -646,7 +545,7 @@ class SQLRepairAgent:
         self.pending[:0] = fresh
 
     def _queue_projection_variants(self, sql: str) -> None:
-        if not self.use_column_permutation:
+        if not self.use_projection_repair:
             return
         norm_sql = _norm_sql(sql)
         rows = self.checked_rows.get(norm_sql)
@@ -656,7 +555,6 @@ class SQLRepairAgent:
 
         variants: List[str] = []
         variants.extend(self._row_agreement_variants(sql, rows))
-        variants.extend(permuted_variants(sql, rows, self.example_rows))
         if self.example_cols and cols:
             variants.extend(projection_repairs(
                 sql, self.example_cols, cols, rows, self.example_rows))
@@ -680,24 +578,27 @@ class SQLRepairAgent:
 
     def _queue_shape_variants(self, sql: str, executed: bool) -> None:
         variants = []
-        variant = extreme_subquery_variant(sql, self.question)
-        if variant:
-            variants.append(variant)
-        variant = total_casualty_variant(sql, self.question)
-        if variant:
-            variants.append(variant)
-        variants.extend(foreign_key_bridge_variants(sql, self.schema_info or {}))
-        variants.extend(foreign_key_join_variants(sql, self.schema_info or {}))
+        if self.use_aggregate_repairs:
+            variant = extreme_subquery_variant(sql, self.question)
+            if variant:
+                variants.append(variant)
+            variant = total_casualty_variant(sql, self.question)
+            if variant:
+                variants.append(variant)
+        if self.use_structural_repairs:
+            variants.extend(foreign_key_bridge_variants(sql, self.schema_info or {}))
         if executed:
-            variants.extend(drop_join_variants(sql, self.schema_info or {}))
-            if not re.search(r"\b(?:never|not|without)\b", self.question, re.I):
-                variant = drop_where_variant(sql)
-                if variant:
-                    variants.append(variant)
-            join_variant = inner_join_variant(sql)
-            if join_variant:
-                variants.append(join_variant)
-        variants.extend(group_by_projection_variants(sql))
+            if self.use_structural_repairs:
+                variants.extend(drop_join_variants(sql, self.schema_info or {}))
+                if not re.search(r"\b(?:never|not|without)\b", self.question, re.I):
+                    variant = drop_where_variant(sql)
+                    if variant:
+                        variants.append(variant)
+                join_variant = inner_join_variant(sql)
+                if join_variant:
+                    variants.append(join_variant)
+        if self.use_aggregate_repairs:
+            variants.extend(group_by_projection_variants(sql))
         constructed = project_from_example(sql, self.example_cols, self.schema_info or {})
         if constructed:
             variants.append(constructed)
@@ -770,6 +671,9 @@ class SQLRepairAgent:
             ok = self.checked_ok.get(norm, False)
             order = candidate_order.get(norm, 999)
             is_draft = (norm == draft_norm)
+            if self.submission_policy == "executed_only":
+                # The example's match is deliberately not consulted.
+                return (not ok, order, is_draft, self.checked_order.get(norm, 999))
             return (not matched, not ok, order, is_draft,
                     self.checked_order.get(norm, 999))
         
@@ -800,29 +704,29 @@ class SQLRepairAgent:
         # Priority 1: matches_example AND schema-valid
         for sql in ranked:
             norm = _norm_sql(sql)
-            if self.checked_match.get(norm):
+            if self.checked_match.get(norm) and self.submission_policy != "executed_only":
                 if self.schema_info and not validate_column_names(self.schema_info, sql):
                     return sql
-        
+
         # Priority 2: matches_example (even if schema-gate fails)
         for sql in ranked:
             norm = _norm_sql(sql)
-            if self.checked_match.get(norm):
+            if self.checked_match.get(norm) and self.submission_policy != "executed_only":
                 return sql
-        
+
         # Priority 3: executed without error AND schema-valid
         for sql in ranked:
             norm = _norm_sql(sql)
             if self.checked_ok.get(norm) is True:
                 if self.schema_info and not validate_column_names(self.schema_info, sql):
                     return sql
-        
+
         # Priority 4: executed without error
         for sql in ranked:
             norm = _norm_sql(sql)
             if self.checked_ok.get(norm) is True:
                 return sql
-        
+
         # Priority 5: unchecked original (fallback)
         return self.original_sql
 

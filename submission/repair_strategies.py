@@ -1,23 +1,19 @@
 """SQL repair strategies based on common error patterns."""
 import sqlglot
 from sqlglot import exp
-from typing import Dict, List, Optional, Any, Set, Tuple
+from typing import Dict, List, Optional
 import re
 import difflib
 
 try:  # repository-root layout
     from submission.schema_utils import (
-        parse_schema, extract_tables_from_sql, extract_columns_from_sql,
-        extract_joins_from_sql, extract_where_conditions, has_aggregate,
-        has_distinct, find_missing_joins, suggest_join_fix,
-        validate_column_names, check_aggregation_groupby, suggest_distinct_fix
+        extract_tables_from_sql, extract_joins_from_sql,
+        validate_column_names
     )
 except ImportError:  # export layout (PYTHONPATH points at this directory)
     from schema_utils import (  # type: ignore
-        parse_schema, extract_tables_from_sql, extract_columns_from_sql,
-        extract_joins_from_sql, extract_where_conditions, has_aggregate,
-        has_distinct, find_missing_joins, suggest_join_fix,
-        validate_column_names, check_aggregation_groupby, suggest_distinct_fix
+        extract_tables_from_sql, extract_joins_from_sql,
+        validate_column_names
     )
 
 
@@ -146,165 +142,6 @@ def _fix_all_column_names(sql: str, schema_info: Dict) -> str:
 # Repair Strategies
 # ---------------------------------------------------------------------------
 
-class MissingJoinRepair(RepairStrategy):
-    """Repair missing JOINs based on schema foreign keys."""
-    def __init__(self):
-        super().__init__("missing_join")
-
-    def can_apply(self, observation: Dict, schema_info: Dict, sql: str) -> bool:
-        missing = find_missing_joins(schema_info, sql)
-        return len(missing) > 0
-
-    def apply(self, observation: Dict, schema_info: Dict, sql: str) -> Optional[str]:
-        return suggest_join_fix(schema_info, sql)
-
-
-class MissingDistinctRepair(RepairStrategy):
-    """Add DISTINCT when counting unique entities that might have duplicates."""
-    def __init__(self):
-        super().__init__("missing_distinct")
-
-    def can_apply(self, observation: Dict, schema_info: Dict, sql: str) -> bool:
-        if "COUNT(" not in sql.upper() or "DISTINCT" in sql.upper():
-            return False
-        if "JOIN" not in sql.upper():
-            return False
-        return True
-
-    def apply(self, observation: Dict, schema_info: Dict, sql: str) -> Optional[str]:
-        try:
-            parsed = sqlglot.parse(sql, read="sqlite")[0]
-            from_clause = parsed.find(exp.From)
-            if not from_clause or not hasattr(from_clause.this, 'name'):
-                return None
-            main_table = from_clause.this.name.lower()
-            if main_table in schema_info["tables"]:
-                pk_cols = [c for c, info in schema_info["tables"][main_table]["columns"].items()
-                          if info.get("pk")]
-                if pk_cols:
-                    pk = pk_cols[0]
-                    new_sql = re.sub(r'COUNT\s*\(\s*\*\s*\)', f'COUNT(DISTINCT {main_table}.{pk})', sql, flags=re.IGNORECASE)
-                    return new_sql
-        except Exception:
-            pass
-        return None
-
-
-class WrongWhereRepair(RepairStrategy):
-    """Fix incorrect WHERE conditions by matching against schema."""
-    def __init__(self):
-        super().__init__("wrong_where")
-
-    def can_apply(self, observation: Dict, schema_info: Dict, sql: str) -> bool:
-        if observation.get("error"):
-            error_msg = str(observation["error"]).lower()
-            if "no such column" in error_msg or "unknown column" in error_msg:
-                return True
-        errors = validate_column_names(schema_info, sql)
-        return len(errors) > 0
-
-    def apply(self, observation: Dict, schema_info: Dict, sql: str) -> Optional[str]:
-        errors = validate_column_names(schema_info, sql)
-        if not errors:
-            return None
-
-        try:
-            # First try: fix qualified column references (table.column)
-            table_map = {}
-            for error in errors:
-                bad_table = error["table"]
-                bad_col = error["column"]
-                
-                if bad_table != "unknown":
-                    correct_table = _find_best_table_match(bad_table, schema_info["tables"])
-                    if correct_table and correct_table != bad_table.lower():
-                        table_map[bad_table] = correct_table
-            
-            if table_map:
-                fixed = _fix_column_references(sql, schema_info, table_map)
-                if fixed != sql:
-                    new_errors = validate_column_names(schema_info, fixed)
-                    if not new_errors:
-                        return fixed
-            
-            # Second try: fix column names using fuzzy matching on all qualified refs
-            fixed = _fix_all_column_names(sql, schema_info)
-            if fixed != sql:
-                new_errors = validate_column_names(schema_info, fixed)
-                if not new_errors:
-                    return fixed
-            
-            # Third try: fix unqualified columns
-            query_tables = extract_tables_from_sql(sql)
-            
-            for error in errors:
-                bad_col = error["column"]
-                if error["table"] == "unknown":
-                    for t in query_tables:
-                        if t in schema_info["tables"]:
-                            best_col = _find_best_column_match(bad_col, t, schema_info)
-                            if best_col and best_col != bad_col:
-                                new_sql = re.sub(rf'\b{re.escape(bad_col)}\b', best_col, sql)
-                                new_errors = validate_column_names(schema_info, new_sql)
-                                if not new_errors:
-                                    return new_sql
-        except Exception:
-            pass
-        return None
-
-
-class MissingGroupByRepair(RepairStrategy):
-    """Add GROUP BY when using aggregates without grouping."""
-    def __init__(self):
-        super().__init__("missing_group_by")
-
-    def can_apply(self, observation: Dict, schema_info: Dict, sql: str) -> bool:
-        return check_aggregation_groupby(sql) == "missing_group_by"
-
-    def apply(self, observation: Dict, schema_info: Dict, sql: str) -> Optional[str]:
-        try:
-            parsed = sqlglot.parse(sql, read="sqlite")[0]
-            select_exprs = []
-            for node in parsed.walk():
-                if isinstance(node, exp.Select):
-                    for expr in node.expressions:
-                        select_exprs.append(expr.sql())
-
-            non_agg = []
-            for expr in select_exprs:
-                if not any(agg in expr.upper() for agg in ["COUNT", "SUM", "AVG", "MIN", "MAX"]):
-                    non_agg.append(expr)
-
-            if non_agg:
-                group_by_str = ", ".join(non_agg)
-                upper_sql = sql.upper()
-                where_pos = upper_sql.find("WHERE")
-                order_pos = upper_sql.find("ORDER BY")
-                limit_pos = upper_sql.find("LIMIT")
-
-                insert_pos = -1
-                if where_pos != -1:
-                    if order_pos != -1:
-                        insert_pos = order_pos
-                    elif limit_pos != -1:
-                        insert_pos = limit_pos
-                    else:
-                        insert_pos = len(sql)
-                else:
-                    if order_pos != -1:
-                        insert_pos = order_pos
-                    elif limit_pos != -1:
-                        insert_pos = limit_pos
-                    else:
-                        insert_pos = len(sql)
-
-                if insert_pos > 0:
-                    return sql[:insert_pos] + f" GROUP BY {group_by_str}" + sql[insert_pos:]
-        except Exception:
-            pass
-        return None
-
-
 class JoinConditionRepair(RepairStrategy):
     """Fix incorrect JOIN conditions."""
     def __init__(self):
@@ -428,61 +265,13 @@ class HintBasedRepair(RepairStrategy):
         return None
 
 
-class RetrievalBasedRepair(RepairStrategy):
-    """Use similar training examples to guide repair."""
-    def __init__(self):
-        super().__init__("retrieval_based")
-
-    def can_apply(self, observation: Dict, schema_info: Dict, sql: str) -> bool:
-        return "retrieved" in observation and observation["retrieved"]
-
-    def apply(self, observation: Dict, schema_info: Dict, sql: str) -> Optional[str]:
-        retrieved = observation.get("retrieved", [])
-        if not retrieved:
-            return None
-        
-        for ex in retrieved[:5]:
-            if "gold_sql" in ex:
-                gold = ex["gold_sql"]
-                errors = validate_column_names(schema_info, gold)
-                if not errors:
-                    return gold
-            
-            if "issue_sql" in ex:
-                candidate = ex["issue_sql"]
-                errors = validate_column_names(schema_info, candidate)
-                if not errors:
-                    return candidate
-        
-        return None
-
-
 def get_all_strategies() -> List[RepairStrategy]:
     """Get all repair strategies in priority order."""
     return [
         HintBasedRepair(),                # Highest priority - use shared hints
-        MissingJoinRepair(),              # FK-based missing joins
-        MissingDistinctRepair(),          # DISTINCT for COUNT with JOIN
-        WrongWhereRepair(),               # Column errors
-        MissingGroupByRepair(),           # Aggregation issues
         JoinConditionRepair(),            # Wrong join conditions
-        RetrievalBasedRepair(),           # Use similar examples
         # QuestionGuidedJoinRepair disabled - adds wrong tables
         # SubqueryRepair disabled - generates broken SQL
     ]
 
 
-def try_repair(observation: Dict, schema_info: Dict, sql: str, max_attempts: int = 3) -> List[str]:
-    """Try multiple repair strategies and return candidate SQLs."""
-    candidates = [sql]
-    strategies = get_all_strategies()
-
-    for strategy in strategies:
-        if strategy.can_apply(observation, schema_info, sql):
-            fixed = strategy.apply(observation, schema_info, sql)
-            if fixed and fixed not in candidates:
-                candidates.append(fixed)
-                if len(candidates) >= max_attempts + 1:
-                    break
-
-    return candidates

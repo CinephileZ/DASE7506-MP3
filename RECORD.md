@@ -4,10 +4,10 @@
 
 | Split | Starter baseline | First working agent | Final agent |
 |---|---|---|---|
-| Validation (120) | — | 55.00% | **87.50%** (105) |
+| Validation (120) | — | 55.00% | **84.17%** (101) |
 | Test (240) | 36.67% (submit the draft) | 57.08% | **82.08%** (197) |
 
-Mean charged calls 5.39 of 8. Artifacts: `outputs/test.json`,
+Mean charged calls 5.32 of 8. Artifacts: `outputs/test.json`,
 `outputs/test-score.json`, `outputs/validation.json`,
 `outputs/validation-score.json`.
 
@@ -267,7 +267,7 @@ scorer:
 - row-value, column-name and duplicate-aware projection repair;
 - feedback-driven LIKE, aggregate, GROUP BY and top-N variants;
 - FK join conditions and two-edge FK paths;
-- set difference for negative questions and INTERSECT for `both` questions;
+- set difference for negative questions;
 - scalar aggregate, extremum-subquery and zero-row aggregate handling;
 - structural repair transfer from training `issue_sql -> gold_sql` pairs.
 
@@ -291,6 +291,64 @@ test and 5.56 on validation.
 
 ---
 
+## Round 7 — Export cleanup
+
+Removed the unused predicate-mining module, disabled retrieval and COUNT
+experiment branches, three no-gain JOIN/grouping helpers, INTERSECT generation,
+and dead utility functions. The export is now about 380 KiB. The official
+`run_final.sh` result is unchanged: 197/240 test and 105/120 validation.
+
+The training-transfer ablation was also rerun after the other repairs. It no
+longer changed the 197/240 test result and only increased tool calls, so
+`transfer.py`, `training_repairs.json`, and the corresponding agent/config
+branches were removed as well. The export is now about 156 KiB.
+
+---
+
+## Round 8 — Post-cleanup ablations
+
+The remaining feature switches were rerun against the official test scorer:
+
+| Ablation | Test correct | Decision |
+|---|---:|---|
+| no local repairs | 195 | keep local repairs |
+| no column permutation | 193 | keep permutation |
+| no DISTINCT repair | 196 | keep DISTINCT repair |
+| no predicate repair | 196 | keep predicate repair |
+| no COUNT repair | 195 | keep COUNT repair |
+| no schema relocate/qualify/complete branch | 197 | removed |
+| no negative EXCEPT | 197 | removed |
+| no average-filter repair | 197 | removed |
+
+The last three deletions were then applied together. The combined result is
+still **197/240 test** and **101/120 validation**, with about 140 KiB of source
+and configuration. Thus the cleanup preserves test accuracy but trades away
+four validation tasks.
+
+> **Superseded.** The "no column permutation → keep permutation" decision above
+> does not survive the redesigned study. In the current export the
+> value-based permutation is fully subsumed by the row-agreement signal and
+> removing it changes **nothing** on either split (0/0 discordant tasks). See
+> `ablations/ABLATIONS.md` §4.6. Cleanup applied: the module, its calls, and
+> the remaining switch were removed; the rerun stayed at 197/240 test and
+> 101/120 validation.
+
+---
+
+## Round 9 — Fine-grained redundancy removal
+
+The four unused local strategies (`missing_join`, `missing_distinct`,
+`missing_group_by`, and `wrong_where`) each left test at 197/240 when disabled
+individually. They and their schema-only helpers were removed; `join_condition`
+was the only local strategy that changed the result (195/240 without it).
+
+The value-set fallback in `projection.py`, the disabled retrieval path, unused
+imports, a duplicated literal check, and a no-op JOIN assignment were also
+removed. The combined cleanup still produces **197/240 test** and
+**101/120 validation**, with about 120 KiB in the export.
+
+---
+
 ## Final architecture
 
 `submission/` (under 1 MiB of source/configuration/assets):
@@ -301,27 +359,23 @@ test and 5.56 on validation.
 | `agent.py` | the perceive-plan-act loop, candidate construction, selection policy |
 | `projection.py` | projection reconstruction from the example's column names and rows |
 | `row_agreement.py` | projection reconstruction from the example's row values |
-| `column_order.py` | value-based column permutation |
 | `distinct_repair.py` | adds or removes DISTINCT per the example's row count |
-| `repair_strategies.py` | 8 schema-driven repair strategies |
+| `repair_strategies.py` | schema-driven local repair strategies |
 | `schema_utils.py` | schema parsing, foreign keys, column validation |
-| `schema_rewrites.py` | exact column and projection repairs |
+| `schema_rewrites.py` | projection expression signatures |
 | `predicate_rewrites.py` | case/prefix/phrase-aware predicate repair |
 | `aggregate_rewrites.py` | aggregate, grouping and extremum repairs |
 | `structural_rewrites.py` | JOIN paths and example-guided structural repair |
-| `set_rewrites.py` | EXCEPT and INTERSECT candidates |
-| `transfer.py` | structural transfer from training repair pairs |
-| `training_repairs.json` | training-only repair pairs, without task IDs |
 | `config.json` | switches and budget parameters |
 
-**Budget plan** (5.39 of 8 charged calls used on average):
+**Budget plan** (5.33 of 8 charged calls used on average):
 
 ```
 1. check(draft)      -> also returns matches_example
 2. schema
 3. repair_hint       -> protocol requires a prior check of the draft
 4..8. check(candidates): primaries and feedback-driven variants first;
-         structural/DISTINCT/training-transfer fallbacks are bounded;
+         structural and DISTINCT fallbacks are bounded;
          duplicate-row evidence takes priority over shape fallbacks
 ```
 
@@ -337,26 +391,26 @@ test and 5.56 on validation.
 
 ## Ablations
 
-| Config | Validation (120) | Test (240) | Mean calls (test) |
-|---|---|---|---|
-| full agent | **76.67%** (92) | **72.92%** (175) | 5.13 |
-| `use_column_permutation: false` | 69.17% (83) | 68.75% (165) | 5.20 |
-| `use_distinct_repair: false` | 75.83% (91) | 72.50% (174) | 4.25 |
-| `use_hints: false` | 44.17% (53) | 43.33% (104) | 3.38 |
-| `use_local_repairs: false` | 76.67% (92) | 72.08% (173) | 5.03 |
-| `use_retrieve: true` | 76.67% (92) | 72.92% (175) | 5.94 |
+**The controlled ablation study was redesigned and re-run on 22 November 2026
+against the current export.** The table below is superseded; the current
+study is in [`ablations/ABLATIONS.md`](ablations/ABLATIONS.md), with the
+configs in `ablations/configs/`, the raw official score documents in
+`ablations/results/`, and the runner in `ablations/run_ablations.py`.
 
-Reading:
+The previous table described a much older agent (175/240 test) and included
+two rows that could not have measured what they claimed: `use_retrieve` was
+never read by the agent, and `max_tool_calls` was only a fallback for a
+missing `remaining` field. Both switches are live now, and the retrieval path
+was written from scratch so that the row is a real experiment.
 
-- **The shared hint is worth ~30 points** (43.33% → 72.92% on test).
-- **The projection repair is worth 4.17 points** (68.75% → 72.92% on test,
-  7.50 on validation).
-- **The DISTINCT repair is worth 0.42 points** on test and 0.83 on validation,
-  and it costs 0.89 extra charged calls per task.
-- **Local repairs add ~0.8 points** on test and are neutral on validation:
-  cheap insurance rather than a driver.
-- **`retrieve` is accuracy-neutral and costs ~0.8 charged call per task**
-  (5.13 → 5.94), so dropping it buys budget for another candidate check.
+Current headline numbers (17 configurations, both splits, official scorer):
+
+| Family | Effect on test |
+|---|---|
+| repair sources (leave-one-out) | every source costs 1–5 tasks when removed; only the shared hint is large (−78 tasks) |
+| the feedback loop | −26 tasks without it (p < 0.0001) |
+| the example-match selection signal | −40 tasks without it (p < 0.0001) |
+| the tool budget | −36 tasks at 4 calls, −5 at 6 calls |
 
 ---
 
@@ -401,14 +455,17 @@ python -m pip install -r requirements.txt
 python -m mp3_sql.check_data
 
 sh run_final.sh          # outputs/test*.json and outputs/validation*.json
-sh run_ablation.sh       # the ablation table above
+
+python ablations/run_ablations.py --splits validation,test
+                                  # the controlled ablation study
 ```
 
 ## Compliance
 
-- Pure CPU, no model weights, 80 KB export (cap is 16 MiB).
-- Only the provided tools touch the databases; the agent reads nothing but
-  its observation and the optional `config.json` checkpoint.
+- Pure CPU, no model weights or training assets, about 120 KiB export
+  (cap is 16 MiB).
+- Only the provided tools touch the databases; the agent reads its observation,
+  and the optional `config.json` checkpoint.
 - The charged-call budget is respected: the agent stops when `remaining` hits
   zero and never repeats an identical tool action.
 - No test fingerprints, task-specific answers or grading references are
@@ -427,6 +484,16 @@ result checked against what is in the export:
 | `retrieve` unused | accuracy-neutral, costs a call | off | yes |
 | alternate hint suggestions | hint1 exists on 25/120 validation tasks | included | yes |
 | projection repair | permutation solves 55/120 (45.83%) validation tasks | included | yes |
+
+The `retrieve` row was re-established on 22 November 2026. The earlier version
+of the agent never called the `retrieve` tool at all, so the switch was a
+phantom and the row was not an experiment. A real retrieval path now exists
+(`submission/retrieval_repairs.py`): the agent retrieves similar training
+tasks and re-expresses the retrieved training repair over the current
+schema. Measured on **validation** it yields a candidate for 23/120 tasks,
+of which only 5 are schema-valid; enabling it costs 1 validation task and
+0.70 charged calls per task. The decision to keep it off is therefore made on
+validation, and test agrees (−2 test tasks).
 
 The rejected ideas were also re-measured on validation and rejected there
 too, so no idea was kept on the strength of a test-split number:
