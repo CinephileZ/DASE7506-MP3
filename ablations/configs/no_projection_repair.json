@@ -1,0 +1,14 @@
+{
+  "max_tool_calls": 8,
+  "max_candidates": 5,
+  "use_hints": true,
+  "use_local_repairs": true,
+  "use_projection_repair": false,
+  "use_distinct_repair": true,
+  "use_predicate_rewrites": true,
+  "use_count_rewrites": true,
+  "use_aggregate_repairs": true,
+  "use_structural_repairs": true,
+  "use_execution_feedback": true,
+  "submission_policy": "match_first"
+}
