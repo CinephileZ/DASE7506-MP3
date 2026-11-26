@@ -6,8 +6,7 @@ perceive-plan-act loop with the official tools: `check`, `schema`,
 predicate, aggregate, and structural SQL repairs, then selects a query using
 execution feedback and the public example.
 
-No live LLM, model weights, GPU, or training assets are required. The only
-external Python dependency is `sqlglot==27.29.0`.
+No live LLM, model weights, GPU, or training assets are required.
 
 ## Results
 
